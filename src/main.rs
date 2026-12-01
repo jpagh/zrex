@@ -37,51 +37,97 @@ Usage:
   zrex completion zsh|bash|fish [--install [--dir DIR]]
   zrex --help | --version
 
-The server comes from --server (-S), or from REX_SERVER, and may be a saved
-server name from ~/.config/zrex/config.toml (or $XDG_CONFIG_HOME/zrex/config.toml),
-local, an HTTP(S) URL, or a Unix socket URL such as
-unix:///Users/you/Library/Application%20Support/rex/server.sock. Without either,
-zrex uses a local Rex server's Unix socket when one is running, and otherwise
-http://127.0.0.1:7297. p is short for pick, and a is short for attach. SESSION
-is a label, a full ID, or the last four or more characters of an ID. When no
-session matches, attach makes one with that label, so the same command opens a
-session and returns to it later. Without SESSION, attach uses the first session.
---window, or -w, picks the window: its number from one, its label, window.block
-(such as 1.2), or - for a new window with the label Rex picks. A label that no
-window has makes a window with that label, with one shell in it. --block, or -b,
-picks a block inside the window by its number from one, its label, or its ID.
-Without --window the client shows the window the session already has, and never
-changes it, leaving what Rex.app shows alone. ls lists every session, its
-windows, and any splits (1.1, 1.2, ...) with a star on the active window and
-block, and the terminal title (or foreground process) a window's focused block
-reports beside the window's label. Without --server or REX_SERVER, ls lists any
-running local server and saved servers from ~/.config/zrex/config.toml (or
-$XDG_CONFIG_HOME/zrex/config.toml), skipping an absent local server when saved
-servers are configured and returning an error when neither is available.
-completion prints a shell completion script that completes server names, session
-labels, window numbers and labels, and block numbers and labels. Pass --install
-(optionally with --dir DIR) to write it to the shell's user completion directory.
-pick (or p)
-fuzzy-searches existing sessions, windows, and splits on the default (when
-running) and saved servers (~/.config/zrex/config.toml, or
-$XDG_CONFIG_HOME/zrex/config.toml). With --server it searches only that server.
-Enter attaches, Ctrl-G toggles the agents view, Ctrl-N creates a new session,
-Ctrl-T creates a new window in a session, Ctrl-R renames a session, window, or
-block, Ctrl-K kills a session, window, or block, and Esc, Ctrl-C, or
-Ctrl-backslash quits. Detaching from a session attached via the picker returns
-to the picker (staying on the agents view if you attached from it), so pressing
-Ctrl-backslash twice detaches all the way back to your shell.
+Commands:
+  ls                   List sessions, windows, splits (1.1, 1.2, ...), active (*)
+                       markers, and live terminal titles or foreground processes.
+                       Without --server or REX_SERVER, queries a running local
+                       server and saved servers from config.toml (skipping an
+                       absent local server when saved servers exist).
+  p, pick              Fuzzy-search sessions, windows, and splits across a
+                       running local server (or REX_SERVER) and saved servers.
+                       With --server, searches only that server.
+  a, attach [SESSION]  Attach to a session block. Creates a new session if no
+                       match exists, or uses the first session when SESSION is
+                       omitted. Without --window, attaches to the session's
+                       active window without changing what Rex.app shows.
+  kill SESSION         Destroy the matching session on the target server.
+  completion SHELL     Print a completion script for zsh, bash, or fish that
+                       completes servers, sessions, windows, and blocks.
 
-While attached:
-  Ctrl-backslash          detach, and leave the session running (returns to picker if launched from it)
-  Alt-Ctrl-backslash      send a literal Ctrl-backslash to the remote block (for nested zrex)
+Arguments:
+  SESSION              Matches a session label, full ID, or the last 4+
+                       characters of an ID.
 
-Use --detach-key (-d), ZREX_DETACH_KEY, or detach_key in config.toml to change
-the detach key (for example ctrl-] or none). When changed, Alt with that key
-forwards the literal control byte to the remote block.
+Options:
+  -S, --server SERVER     Target server: saved alias from config.toml, `local`
+                          (reserved), HTTP(S)/WS(S) URL, bare host:port, or
+                          unix:// socket URL (for example
+                          unix:///path/to/server.sock). Overrides REX_SERVER.
+                          Default: local Unix socket if running, otherwise
+                          http://127.0.0.1:7297.
+  -w, --window SELECTOR   Window for attach: 1-based number, label, window.block
+                          (such as 1.2), or `-` for a new window with a server
+                          label. An unmatched label creates a new window with
+                          one shell block.
+  -b, --block SELECTOR    Block inside the window for attach: 1-based number,
+                          label, full ID, or 4+ character ID suffix.
+  -d, --detach-key KEY    Detach key for attach and pick (default: ctrl-\\).
+                          Accepts ctrl-a..ctrl-z, ctrl-\\, ctrl-], ctrl-^,
+                          ctrl-_, ctrl-@, or none (off, disabled). Overrides
+                          ZREX_DETACH_KEY and config.toml.
+      --install           Write the completion script to the shell's user
+                          completion directory (bash, fish, or zsh).
+      --dir DIR           Target directory for `completion --install`.
+  -h, --help              Print this help text and exit.
+  -V, --version           Print version and exit.
 
-Terminal output streams directly to your terminal, so your terminal's own
-scrollback, mouse selection, and clipboard work as they always do.";
+Picker Controls (zrex pick):
+  Type to filter by server, session, window/block, process, terminal title,
+  or OSC 7501 program status.
+
+  Up/Down, Tab/Shift-Tab  Move selection
+  Enter                   Attach to the selected target
+  Ctrl-G                  Toggle Agents view (sorted by attention priority)
+  Ctrl-N                  Create a new session
+  Ctrl-T                  Create a new window in a session
+  Ctrl-R                  Rename session, window, or block (Ctrl-U resets)
+  Ctrl-K                  Kill session, window, or block (s/w/b picks scope)
+  Ctrl-U                  Clear the current input
+  Ctrl-A / Ctrl-E         Move cursor to start or end of input (or Home/End)
+  Alt-Left / Alt-Right    Move by word (also Ctrl-Left/Right, Alt-B/F)
+  Esc                     Leave prompt or Agents view, or quit
+  Ctrl-C, Ctrl-\\          Quit immediately (uses configured detach key)
+
+While Attached:
+  Ctrl-\\                  Detach and leave the session running. Returns to the
+                          picker if launched from it (press twice to exit to
+                          your shell).
+  Alt-Ctrl-\\              Send a literal Ctrl-\\ to the remote block for nested
+                          zrex (uses Alt with your configured detach key).
+
+  Terminal output streams directly to your terminal, so native scrollback,
+  mouse selection, clipboard, and OSC sequences work normally. zrex reconnects
+  automatically when the connection drops.
+
+Configuration & Environment:
+  ~/.config/zrex/config.toml (or $XDG_CONFIG_HOME/zrex/config.toml)
+    detach_key = \"ctrl-]\"   Default detach key
+    [servers]               Saved server aliases (name = \"https://...\").
+                            The name `local` is reserved.
+
+  REX_SERVER                Default server (overridden by --server)
+  ZREX_DETACH_KEY           Default detach key (overridden by --detach-key)
+  XDG_CONFIG_HOME           Overrides ~/.config for config.toml and fish
+  XDG_DATA_HOME             Overrides ~/.local/share for bash and zsh
+
+Examples:
+  zrex pick                      Open the interactive fuzzy picker
+  zrex ls                        List sessions on local and saved servers
+  zrex -S office a work          Attach to or create session `work` on `office`
+  zrex a work -w 1.2             Attach to window 1, split block 2
+  zrex a work -w -               Create a new window in `work` and attach
+  zrex -d ctrl-] a work          Attach using Ctrl-] as the detach key
+  zrex completion zsh --install  Install zsh tab completions";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
