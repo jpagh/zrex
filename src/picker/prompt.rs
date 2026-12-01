@@ -16,9 +16,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
     ManageScope, ManageTarget, ProgramState, SessionChoice, StyleRole, StyledSpan, Target,
-    format_warnings_summary, styled_server_row, styled_tree_manage_row, styled_tree_session_row,
+    format_warnings_summary, styled_scope_row, styled_server_row, styled_tree_manage_row,
+    styled_tree_session_row,
 };
-use crate::config::DetachKey;
+use crate::config::{DetachKey, PickerLayout};
 use crate::text::truncate_with_ellipsis;
 
 const MIN_INPUT_WIDTH: usize = 12;
@@ -198,6 +199,7 @@ const SCOPE_COLUMN_WIDTH: usize = 9;
 struct ManageChoice {
     target: ManageTarget,
     server_name: String,
+    display: String,
     leaf_label: String,
     detail: String,
     initial_label: String,
@@ -247,6 +249,7 @@ pub(super) struct PickerState {
     attach_first: usize,
     attach_tree_first: usize,
     view: AttachView,
+    layout: PickerLayout,
     mode: Mode,
     feedback: Option<Feedback>,
     discovery_warnings: Vec<String>,
@@ -276,6 +279,7 @@ impl PickerState {
             attach_first: 0,
             attach_tree_first: 0,
             view: AttachView::All,
+            layout: PickerLayout::default(),
             mode: Mode::Attach,
             feedback: None,
             discovery_warnings: Vec::new(),
@@ -291,6 +295,23 @@ impl PickerState {
 
     pub(super) fn set_detach_key(&mut self, detach_key: DetachKey) {
         self.detach_key = detach_key;
+    }
+
+    pub(super) fn set_layout(&mut self, layout: PickerLayout) {
+        if self.layout == layout {
+            return;
+        }
+        let prev = self.selected_identity();
+        self.layout = layout;
+        self.recompute_matches();
+        if let Some((prev_server, prev_key)) = prev
+            && let Some(pos) = self.matches.iter().position(|&(index, _)| {
+                let target = &self.targets[index];
+                self.is_on_server(target, &prev_server) && prev_key.matches_block(target)
+            })
+        {
+            self.attach_selected = pos;
+        }
     }
 
     pub(super) fn is_attach_mode(&self) -> bool {
@@ -505,7 +526,7 @@ impl PickerState {
                     })
             })
             .collect();
-        if agents_only && pattern.is_empty() {
+        if agents_only && self.layout == PickerLayout::Tree && pattern.is_empty() {
             // Group by host and session for the tree view while floating the
             // highest-priority host, session, and agent to the top.
             let mut host_rank: HashMap<usize, u8> = HashMap::new();
@@ -587,6 +608,7 @@ impl PickerState {
                         scope: ManageScope::Session,
                     },
                     server_name: session.server_name.clone(),
+                    display: session.display_name(),
                     leaf_label: session.label.clone(),
                     detail: "(no windows)".to_owned(),
                     initial_label: session.label.clone(),
@@ -598,6 +620,7 @@ impl PickerState {
         let &(target_index, _) = self.matches.get(self.attach_selected)?;
         let target = &self.targets[target_index];
         let session = &self.sessions[target.session_index];
+        let session_display = session.display_name();
         let (win_count, blk_count) = self.session_counts(target.session_index);
 
         let session_detail = if for_kill {
@@ -614,6 +637,7 @@ impl PickerState {
             Some(label) => format!("{} {label}", target.window_number),
             None => target.window_number.to_string(),
         };
+        let window_display = format!("{session_display} / {window_leaf}");
         let window_detail = if for_kill {
             format!(
                 "({} {})",
@@ -638,6 +662,7 @@ impl PickerState {
             Some(name) => format!("{block_index_text} {name}"),
             None => block_index_text,
         };
+        let block_display = format!("{session_display} / {block_leaf}");
         let block_detail = if for_kill && target.window_block_count == 1 {
             "(closes window)".to_owned()
         } else {
@@ -652,6 +677,7 @@ impl PickerState {
                     scope: ManageScope::Session,
                 },
                 server_name: session.server_name.clone(),
+                display: session_display,
                 leaf_label: session.label.clone(),
                 detail: session_detail,
                 initial_label: session.label.clone(),
@@ -663,6 +689,7 @@ impl PickerState {
                     scope: ManageScope::Window(target.window_id.clone()),
                 },
                 server_name: session.server_name.clone(),
+                display: window_display,
                 leaf_label: window_leaf,
                 detail: window_detail,
                 initial_label: target.window_label.clone().unwrap_or_default(),
@@ -674,6 +701,7 @@ impl PickerState {
                     scope: ManageScope::Block(target.block_id.clone()),
                 },
                 server_name: session.server_name.clone(),
+                display: block_display,
                 leaf_label: block_leaf,
                 detail: block_detail,
                 initial_label: target.block_label.clone().unwrap_or_default(),
@@ -697,6 +725,7 @@ impl PickerState {
                         scope: ManageScope::Session,
                     },
                     server_name: other.server_name.clone(),
+                    display: other.display_name(),
                     leaf_label: other.label.clone(),
                     detail: "(no windows)".to_owned(),
                     initial_label: other.label.clone(),
@@ -738,6 +767,10 @@ impl PickerState {
                         AttachView::Agents => AttachView::All,
                     };
                     self.set_view(next);
+                    None
+                }
+                (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
+                    self.set_layout(self.layout.toggle());
                     None
                 }
                 (KeyCode::Enter, _) if !self.matches.is_empty() => {
@@ -845,11 +878,16 @@ impl PickerState {
             },
             Mode::NewWindow {
                 session_index,
+                first,
                 input,
-                ..
             } => match (code, modifiers) {
                 (KeyCode::Esc, _) => {
                     self.mode = Mode::Attach;
+                    None
+                }
+                (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
+                    self.layout = self.layout.toggle();
+                    *first = 0;
                     None
                 }
                 (KeyCode::Enter, _) => Some(Outcome::Selected(Selection::Attach(
@@ -883,12 +921,17 @@ impl PickerState {
             Mode::Rename {
                 choices,
                 selected,
+                first,
                 input,
                 dirty,
-                ..
             } => match (code, modifiers) {
                 (KeyCode::Esc, _) => {
                     self.mode = Mode::Attach;
+                    None
+                }
+                (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
+                    self.layout = self.layout.toggle();
+                    *first = 0;
                     None
                 }
                 (KeyCode::Enter, _) => {
@@ -922,10 +965,17 @@ impl PickerState {
                 }
             },
             Mode::Kill {
-                choices, selected, ..
+                choices,
+                selected,
+                first,
             } => match (code, modifiers) {
                 (KeyCode::Esc, _) => {
                     self.mode = Mode::Attach;
+                    None
+                }
+                (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
+                    self.layout = self.layout.toggle();
+                    *first = 0;
                     None
                 }
                 (KeyCode::Char('n' | 'N'), mods)
@@ -1065,7 +1115,8 @@ impl PickerState {
 
         let (prompt, displayed, offset, prompt_color) = match &mut self.mode {
             Mode::Attach => {
-                let use_tree = self.attach_input.text().is_empty();
+                let use_tree =
+                    self.layout == PickerLayout::Tree && self.attach_input.text().is_empty();
                 self.attach_first =
                     scroll_first(self.attach_first, self.attach_selected, list_rows);
                 if rows > 1 && width > 2 {
@@ -1152,10 +1203,20 @@ impl PickerState {
                         }
                     }
                 }
+                let layout_hint = match self.layout {
+                    PickerLayout::Compact => "tree",
+                    PickerLayout::Tree => "compact",
+                };
                 let (prompt, prompt_color) = match self.view {
                     AttachView::All => {
+                        let full = format!(
+                            "Attach (Ctrl-G agents, Ctrl-V {layout_hint}, Ctrl-N session, Ctrl-T window, Ctrl-R rename, Ctrl-K kill, Esc)> "
+                        );
+                        let medium = format!(
+                            "Attach (^G agents, ^V {layout_hint}, ^N session, ^T window, ^R rename, ^K kill, Esc)> "
+                        );
                         let prompt = if self.servers.is_empty() {
-                            choose_prompt(width, &["Attach (Esc)> ", "Attach> "])
+                            choose_prompt(width, &["Attach (Esc)> ", "Attach> "]).to_owned()
                         } else if self.sessions.is_empty() {
                             choose_prompt(
                                 width,
@@ -1165,22 +1226,31 @@ impl PickerState {
                                     "Attach> ",
                                 ],
                             )
+                            .to_owned()
                         } else {
                             choose_prompt(
                                 width,
                                 &[
-                                    "Attach (Ctrl-G agents, Ctrl-N session, Ctrl-T window, Ctrl-R rename, Ctrl-K kill, Esc)> ",
-                                    "Attach (^G agents, ^N session, ^T window, ^R rename, ^K kill, Esc)> ",
-                                    "Attach (^G/^N/^T/^R/^K/Esc)> ",
+                                    &full,
+                                    &medium,
+                                    "Attach (^G/^V/^N/^T/^R/^K/Esc)> ",
                                     "Attach> ",
                                 ],
                             )
+                            .to_owned()
                         };
                         (prompt, Color::DarkCyan)
                     }
                     AttachView::Agents => {
+                        let full = format!(
+                            "Agents (Ctrl-G all, Ctrl-V {layout_hint}, Ctrl-N session, Ctrl-T window, Ctrl-R rename, Ctrl-K kill, Esc: back)> "
+                        );
+                        let medium = format!(
+                            "Agents (^G all, ^V {layout_hint}, ^N session, ^T window, ^R rename, ^K kill, Esc)> "
+                        );
                         let prompt = if self.servers.is_empty() {
                             choose_prompt(width, &["Agents (Ctrl-G all, Esc: back)> ", "Agents> "])
+                                .to_owned()
                         } else if self.sessions.is_empty() {
                             choose_prompt(
                                 width,
@@ -1190,16 +1260,18 @@ impl PickerState {
                                     "Agents> ",
                                 ],
                             )
+                            .to_owned()
                         } else {
                             choose_prompt(
                                 width,
                                 &[
-                                    "Agents (Ctrl-G all, Ctrl-N session, Ctrl-T window, Ctrl-R rename, Ctrl-K kill, Esc: back)> ",
-                                    "Agents (^G all, ^N session, ^T window, ^R rename, ^K kill, Esc)> ",
-                                    "Agents (^G/^N/^T/^R/^K/Esc)> ",
+                                    &full,
+                                    &medium,
+                                    "Agents (^G/^V/^N/^T/^R/^K/Esc)> ",
                                     "Agents> ",
                                 ],
                             )
+                            .to_owned()
                         };
                         (prompt, Color::DarkMagenta)
                     }
@@ -1207,7 +1279,7 @@ impl PickerState {
                 let (displayed, offset) = self
                     .attach_input
                     .visible(width.saturating_sub(prompt.width()));
-                (prompt.to_owned(), displayed, offset, prompt_color)
+                (prompt, displayed, offset, prompt_color)
             }
             Mode::NewSession {
                 server_index,
@@ -1240,18 +1312,38 @@ impl PickerState {
                 input,
             } => {
                 let session_label = self.sessions[*session_index].display_name();
-                render_new_window_mode(
-                    out,
-                    &self.sessions,
-                    *session_index,
-                    first,
-                    input,
-                    &session_label,
-                    rows,
-                    width,
-                    list_rows,
-                    use_color,
-                )?
+                match self.layout {
+                    PickerLayout::Tree => render_new_window_mode(
+                        out,
+                        &self.sessions,
+                        *session_index,
+                        first,
+                        input,
+                        &session_label,
+                        rows,
+                        width,
+                        list_rows,
+                        use_color,
+                    )?,
+                    PickerLayout::Compact => render_create_mode(
+                        out,
+                        &self.sessions,
+                        *session_index,
+                        first,
+                        input,
+                        CreatePromptCopy {
+                            noun: "window",
+                            prep: "in",
+                            container_noun: "session",
+                            container_display: &session_label,
+                        },
+                        rows,
+                        width,
+                        list_rows,
+                        use_color,
+                        |session, cols| session.styled_row(cols),
+                    )?,
+                }
             }
             Mode::Rename {
                 choices,
@@ -1268,6 +1360,7 @@ impl PickerState {
                         *selected,
                         list_rows,
                         width - 2,
+                        self.layout,
                         use_color,
                     )?;
                     if rendered < list_rows {
@@ -1308,6 +1401,7 @@ impl PickerState {
                         *selected,
                         list_rows,
                         width - 2,
+                        self.layout,
                         use_color,
                     )?;
                 }
@@ -1473,6 +1567,7 @@ fn create_mode_prompt(width: usize, has_multiple: bool, copy: CreatePromptCopy<'
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_manage_choices(
     out: &mut impl Write,
     choices: &[ManageChoice],
@@ -1480,8 +1575,23 @@ fn render_manage_choices(
     selected: usize,
     list_rows: usize,
     max_width: usize,
+    layout: PickerLayout,
     use_color: bool,
 ) -> io::Result<usize> {
+    if layout == PickerLayout::Compact {
+        *first = scroll_first(*first, selected, list_rows);
+        let mut rendered = 0;
+        for (line, choice) in choices.iter().skip(*first).take(list_rows).enumerate() {
+            let active = *first + line == selected;
+            queue!(out, MoveTo(0, (line + 1) as u16))?;
+            let tag = format!("{:<SCOPE_COLUMN_WIDTH$}", choice.target.scope.label());
+            let spans = styled_scope_row(&tag, &choice.display, &choice.detail, max_width);
+            render_row(out, &spans, &[], active, use_color)?;
+            rendered += 1;
+        }
+        return Ok(rendered);
+    }
+
     let tree_lines = build_manage_tree_lines(choices);
     *first = scroll_tree_rows(
         *first,
@@ -3142,10 +3252,9 @@ mod tests {
         );
         assert_eq!(state.view, AttachView::Agents);
 
-        // Excludes plain zsh (0); groups by host and session sorted by highest attention priority:
-        // office/api (blocked 6, working 4, done 3), then local/work (error 5, working 7, idle 2, none 1).
+        // Excludes plain zsh (0); sorts blocked(6), error(5), working(4, 7), done(3), idle(2), none(1).
         let ordered: Vec<usize> = state.matches.iter().map(|&(idx, _)| idx).collect();
-        assert_eq!(ordered, vec![6, 4, 3, 5, 7, 2, 1]);
+        assert_eq!(ordered, vec![6, 5, 4, 7, 3, 2, 1]);
 
         // Agents prompt renders distinctly.
         let mut buf = Vec::new();
@@ -3176,14 +3285,14 @@ mod tests {
             state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
             None
         );
-        // Move down to working agent in office (index 4).
+        // Move down to error agent (index 5).
         assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
-        assert_eq!(state.matches[state.attach_selected].0, 4);
+        assert_eq!(state.matches[state.attach_selected].0, 5);
 
-        // Esc from Agents returns to All view and keeps index 4 selected.
+        // Esc from Agents returns to All view and keeps index 5 selected.
         assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
         assert_eq!(state.view, AttachView::All);
-        assert_eq!(state.matches[state.attach_selected].0, 4);
+        assert_eq!(state.matches[state.attach_selected].0, 5);
 
         // Ctrl-G from All while highlighting an agent keeps it selected in Agents.
         assert_eq!(
@@ -3191,7 +3300,7 @@ mod tests {
             None
         );
         assert_eq!(state.view, AttachView::Agents);
-        assert_eq!(state.matches[state.attach_selected].0, 4);
+        assert_eq!(state.matches[state.attach_selected].0, 5);
 
         // Ctrl-G back to All, then Esc from All cancels the picker.
         assert_eq!(
@@ -3236,8 +3345,8 @@ mod tests {
         assert_eq!(state.attach_input.text(), "");
         assert_eq!(state.matches[state.attach_selected].0, 6);
 
-        // Background refresh updates block:blk from blocked -> working; local/work (error 5)
-        // floats above office/api (working 4, 6), and block:blk stays highlighted.
+        // Background refresh updates block:blk from blocked -> working; it stays in Agents view
+        // and stays highlighted even though its sorted rank moved behind error (index 5).
         let mut refreshed_targets = targets;
         refreshed_targets[6] = refreshed_targets[6]
             .clone()
@@ -3245,7 +3354,7 @@ mod tests {
         state.apply_discovery(refreshed_targets, sessions, servers, None);
         assert_eq!(state.view, AttachView::Agents);
         let ordered: Vec<usize> = state.matches.iter().map(|&(idx, _)| idx).collect();
-        assert_eq!(ordered, vec![5, 7, 2, 1, 4, 6, 3]);
+        assert_eq!(ordered, vec![5, 4, 6, 7, 3, 2, 1]);
         assert_eq!(state.matches[state.attach_selected].0, 6);
     }
 
@@ -3552,10 +3661,24 @@ mod tests {
     }
 
     #[test]
-    fn default_attach_view_renders_grouped_tree_with_aligned_status_and_switches_to_flat_on_filter_or_agents()
-     {
+    fn tree_layout_toggles_with_ctrl_v_and_renders_right_aligned_status_in_all_and_agents() {
         let (targets, sessions, servers) = tree_fixture();
         let mut state = PickerState::new(targets, sessions, servers);
+
+        // Default layout is compact (flat rows).
+        assert_eq!(state.layout, PickerLayout::Compact);
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 15, false).unwrap();
+        let compact = strip_ansi(&String::from_utf8(buf).unwrap());
+        assert!(compact.contains("[local] work / 1 zsh"));
+        assert!(!compact.contains("  ├─ work"));
+
+        // Ctrl-V switches to tree layout.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            None
+        );
+        assert_eq!(state.layout, PickerLayout::Tree);
 
         let mut buf = Vec::new();
         state.render(&mut buf, 100, 15, false).unwrap();
@@ -3661,6 +3784,7 @@ mod tests {
     fn tree_view_scrolls_headers_into_view_and_handles_narrow_terminals() {
         let (targets, sessions, servers) = tree_fixture();
         let mut state = PickerState::new(targets, sessions, servers);
+        state.set_layout(PickerLayout::Tree);
 
         // 6 rows total -> 1 prompt row + 5 list rows. Total tree lines = 9.
         let mut buf = Vec::new();
@@ -3701,11 +3825,21 @@ mod tests {
 
     #[test]
     fn new_window_rename_and_kill_modes_render_grouped_tree_with_right_aligned_details() {
-        // 1. NewWindow (Ctrl-T) groups sessions by [host] in a tree.
+        // 1. NewWindow (Ctrl-T) defaults to compact, and toggles to host-grouped tree via Ctrl-V.
         let (targets, sessions, servers) = tree_fixture();
         let mut state = PickerState::new(targets, sessions, servers);
         assert_eq!(
             state.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            None
+        );
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 12, false).unwrap();
+        let compact = strip_ansi(&String::from_utf8(buf).unwrap());
+        assert!(compact.contains("> [local] work"));
+        assert!(!compact.contains("> ├─ work"));
+
+        assert_eq!(
+            state.handle_key(KeyCode::Char('v'), KeyModifiers::CONTROL),
             None
         );
         let mut buf = Vec::new();
@@ -3721,6 +3855,7 @@ mod tests {
         // 2. Kill (Ctrl-K) nests Session -> Window -> Block under [host] with right-aligned details.
         let (targets, sessions, servers) = split_fixture();
         let mut state = PickerState::new(targets, sessions, servers);
+        state.set_layout(PickerLayout::Tree);
         assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
             state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),

@@ -11,7 +11,7 @@ use tokio::time::{Duration, Instant, timeout_at};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app;
-use crate::config::{self, DISCOVERY_TIME, DetachKey, Server, ServerConfig};
+use crate::config::{self, DISCOVERY_TIME, DetachKey, PickerLayout, Server, ServerConfig};
 use crate::discovery::{LocalDiscovery, NO_SERVER_FOUND, probe_local};
 use crate::rex::{BlockRef, ServerAddress, control::Control, proto::ApiError};
 use crate::session;
@@ -51,6 +51,10 @@ pub(super) struct SessionChoice {
 impl SessionChoice {
     pub(super) fn display_name(&self) -> String {
         format!("[{}] {}", self.server_name, self.label)
+    }
+
+    pub(super) fn styled_row(&self, columns: usize) -> Vec<StyledSpan> {
+        styled_label(&self.display_name(), columns)
     }
 }
 
@@ -741,7 +745,11 @@ fn apply_discovery_event(
     );
 }
 
-pub async fn run(server_config: &ServerConfig, detach_key: DetachKey) -> Result<()> {
+pub async fn run(
+    server_config: &ServerConfig,
+    detach_key: DetachKey,
+    layout: PickerLayout,
+) -> Result<()> {
     app::ensure_terminal()?;
     let loaded = load_servers(server_config).await?;
 
@@ -750,6 +758,7 @@ pub async fn run(server_config: &ServerConfig, detach_key: DetachKey) -> Result<
     let mut outcome = DiscoveryOutcome::empty();
     let mut state = prompt::PickerState::new(Vec::new(), Vec::new(), Vec::new());
     state.set_detach_key(detach_key);
+    state.set_layout(layout);
 
     let initial_stream = DiscoveryStream::start(&loaded);
     state.set_loading(initial_stream.pending_names(), false);
@@ -1938,6 +1947,69 @@ fn push_label_spans(
             search_offset: None,
         });
     }
+}
+
+pub(super) fn styled_scope_row(
+    tag: &str,
+    target: &str,
+    detail: &str,
+    columns: usize,
+) -> Vec<StyledSpan> {
+    if columns == 0 {
+        return Vec::new();
+    }
+    let ellipsis_width = '…'.width().unwrap_or(1);
+    let mut spans = Vec::new();
+    let tag_width = tag.width();
+    if tag_width >= columns {
+        let (visible, truncated) = truncate_to_columns(tag, columns);
+        if !visible.is_empty() {
+            spans.push(StyledSpan {
+                role: StyleRole::Title,
+                text: visible,
+                search_offset: None,
+            });
+        }
+        if truncated {
+            spans.push(StyledSpan {
+                role: StyleRole::Title,
+                text: "…".to_owned(),
+                search_offset: None,
+            });
+        }
+        return spans;
+    }
+
+    spans.push(StyledSpan {
+        role: StyleRole::Title,
+        text: tag.to_owned(),
+        search_offset: None,
+    });
+    let remaining = columns - tag_width;
+
+    let target_width = target.width();
+    if !detail.is_empty() && target_width + 1 + detail.width() <= remaining {
+        push_label_spans(&mut spans, target, 0, false);
+        spans.push(StyledSpan {
+            role: StyleRole::Title,
+            text: format!(" {detail}"),
+            search_offset: None,
+        });
+    } else if !detail.is_empty() && target_width + 1 + ellipsis_width < remaining {
+        push_label_spans(&mut spans, target, 0, false);
+        let (visible, _) = truncate_to_columns(detail, remaining - target_width - 1);
+        if !visible.is_empty() {
+            spans.push(StyledSpan {
+                role: StyleRole::Title,
+                text: format!(" {visible}…"),
+                search_offset: None,
+            });
+        }
+    } else {
+        let (visible, truncated) = truncate_to_columns(target, remaining);
+        push_label_spans(&mut spans, &visible, 0, truncated);
+    }
+    spans
 }
 
 pub(super) fn styled_tree_manage_row(

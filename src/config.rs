@@ -100,10 +100,41 @@ impl FromStr for DetachKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickerLayout {
+    #[default]
+    Compact,
+    Tree,
+}
+
+impl PickerLayout {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Compact => Self::Tree,
+            Self::Tree => Self::Compact,
+        }
+    }
+}
+
+impl FromStr for PickerLayout {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "compact" => Ok(Self::Compact),
+            "tree" => Ok(Self::Tree),
+            _ => bail!("invalid picker layout `{trimmed}`; use `compact` or `tree`"),
+        }
+    }
+}
+
 #[derive(Clone, Default, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub detach_key: Option<String>,
+    #[serde(default)]
+    pub picker_layout: Option<String>,
     #[serde(default)]
     pub servers: BTreeMap<String, String>,
 }
@@ -214,6 +245,29 @@ pub(crate) fn resolve_detach_key_in(
     {
         Some(raw) => raw.parse(),
         None => Ok(DetachKey::default()),
+    }
+}
+
+/// Resolves the picker layout from `ZREX_PICKER_LAYOUT`, `picker_layout` in
+/// `config.toml`, or the default (`compact`).
+pub fn resolve_picker_layout(env: Option<&str>) -> Result<PickerLayout> {
+    if let Some(raw) = env.filter(|value| !value.trim().is_empty()) {
+        return raw.parse();
+    }
+    resolve_picker_layout_in(&load_config()?, None)
+}
+
+pub(crate) fn resolve_picker_layout_in(config: &Config, env: Option<&str>) -> Result<PickerLayout> {
+    if let Some(raw) = env.filter(|value| !value.trim().is_empty()) {
+        return raw.parse();
+    }
+    match config
+        .picker_layout
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        Some(raw) => raw.parse(),
+        None => Ok(PickerLayout::default()),
     }
 }
 
@@ -380,6 +434,7 @@ mod tests {
     fn sample_config(entries: &[(&str, &str)]) -> Config {
         Config {
             detach_key: None,
+            picker_layout: None,
             servers: entries
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -619,5 +674,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resolved.server.address, direct.server.address);
+    }
+
+    #[test]
+    fn parses_and_resolves_picker_layout() {
+        assert_eq!(
+            "compact".parse::<PickerLayout>().unwrap(),
+            PickerLayout::Compact
+        );
+        assert_eq!(
+            "  TREE  ".parse::<PickerLayout>().unwrap(),
+            PickerLayout::Tree
+        );
+        assert_eq!(PickerLayout::Compact.toggle(), PickerLayout::Tree);
+        assert_eq!(PickerLayout::Tree.toggle(), PickerLayout::Compact);
+        assert!("flat".parse::<PickerLayout>().is_err());
+
+        let default_cfg = Config::default();
+        assert_eq!(
+            resolve_picker_layout_in(&default_cfg, None).unwrap(),
+            PickerLayout::Compact
+        );
+        assert_eq!(
+            resolve_picker_layout_in(&default_cfg, Some("tree")).unwrap(),
+            PickerLayout::Tree
+        );
+
+        let tree_cfg = Config {
+            picker_layout: Some("tree".to_owned()),
+            ..Config::default()
+        };
+        assert_eq!(
+            resolve_picker_layout_in(&tree_cfg, None).unwrap(),
+            PickerLayout::Tree
+        );
+        // Blank env falls through to config; non-empty env overrides config.
+        assert_eq!(
+            resolve_picker_layout_in(&tree_cfg, Some("   ")).unwrap(),
+            PickerLayout::Tree
+        );
+        assert_eq!(
+            resolve_picker_layout_in(&tree_cfg, Some("compact")).unwrap(),
+            PickerLayout::Compact
+        );
     }
 }
