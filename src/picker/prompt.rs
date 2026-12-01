@@ -422,6 +422,7 @@ impl PickerState {
         let prev = self.selected_identity();
         let prev_selected = self.attach_selected;
         let prev_first = self.attach_first;
+        let prev_tree_first = self.attach_tree_first;
 
         self.targets = targets;
         self.sessions = sessions;
@@ -431,6 +432,7 @@ impl PickerState {
         self.labels = self.targets.iter().map(Target::search_text).collect();
         self.recompute_matches();
         self.attach_first = prev_first;
+        self.attach_tree_first = prev_tree_first;
 
         if let Some(focus) = self.pending_focus.as_ref()
             && let Some(pos) = self.find_focus_target(focus)
@@ -3796,7 +3798,7 @@ mod tests {
     #[test]
     fn tree_view_scrolls_headers_into_view_and_handles_narrow_terminals() {
         let (targets, sessions, servers) = tree_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
         state.set_layout(PickerLayout::Tree);
 
         // 6 rows total -> 1 prompt row + 5 list rows. Total tree lines = 9.
@@ -3817,6 +3819,12 @@ mod tests {
         assert!(screen.contains("[office]"));
         assert!(screen.contains("└─ api"));
         assert!(screen.contains(">    └─ 1 cargo"));
+        let scrolled_tree_first = state.attach_tree_first;
+        assert!(scrolled_tree_first > 0);
+
+        // Background auto-refresh preserves tree scroll position without jumping back to 0.
+        state.apply_server_update(targets, sessions, servers, None, false);
+        assert_eq!(state.attach_tree_first, scrolled_tree_first);
 
         // Move back up to target 0: [local] and work headers scroll back into view.
         for _ in 0..3 {
