@@ -88,6 +88,7 @@ Picker Controls (zrex pick):
   Up/Down, Tab/Shift-Tab  Move selection
   Enter                   Attach to the selected target
   Ctrl-G                  Toggle Agents view (sorted by attention priority)
+  Ctrl-V                  Toggle compact / tree layout
   Ctrl-N                  Create a new session
   Ctrl-T                  Create a new window in a session
   Ctrl-R                  Rename session, window, or block (Ctrl-U resets)
@@ -112,11 +113,13 @@ While Attached:
 Configuration & Environment:
   ~/.config/zrex/config.toml (or $XDG_CONFIG_HOME/zrex/config.toml)
     detach_key = \"ctrl-]\"   Default detach key
+    picker_layout = \"tree\"  Default picker layout (compact or tree)
     [servers]               Saved server aliases (name = \"https://...\").
                             The name `local` is reserved.
 
   REX_SERVER                Default server (overridden by --server)
   ZREX_DETACH_KEY           Default detach key (overridden by --detach-key)
+  ZREX_PICKER_LAYOUT        Default picker layout (compact or tree)
   XDG_CONFIG_HOME           Overrides ~/.config for config.toml and fish
   XDG_DATA_HOME             Overrides ~/.local/share for bash and zsh
 
@@ -483,7 +486,9 @@ async fn main() -> Result<()> {
                 detach_key.as_deref(),
                 env::var("ZREX_DETACH_KEY").ok().as_deref(),
             )?;
-            picker::run(&server_config, detach_key).await
+            let layout =
+                config::resolve_picker_layout(env::var("ZREX_PICKER_LAYOUT").ok().as_deref())?;
+            picker::run(&server_config, detach_key, layout).await
         }
         Command::Attach {
             target,
