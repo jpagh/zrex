@@ -42,6 +42,7 @@ pub(super) enum StepEvent {
     Discovery(super::ServerDiscoveryEvent),
     DiscoveryFinished,
     FlushPending,
+    AutoRefresh,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -396,6 +397,7 @@ impl PickerState {
     ) {
         let prev = self.selected_identity();
         let prev_selected = self.attach_selected;
+        let prev_first = self.attach_first;
 
         self.targets = targets;
         self.sessions = sessions;
@@ -404,6 +406,7 @@ impl PickerState {
         }
         self.labels = self.targets.iter().map(Target::search_text).collect();
         self.recompute_matches();
+        self.attach_first = prev_first;
 
         if let Some(focus) = self.pending_focus.as_ref()
             && let Some(pos) = self.find_focus_target(focus)
@@ -1474,10 +1477,20 @@ impl Screen {
         &mut self,
         state: &mut PickerState,
         has_pending_updates: bool,
+        refresh_at: Option<std::time::Instant>,
     ) -> io::Result<StepEvent> {
         let mut out = io::stdout();
         self.render(&mut out, state)?;
         loop {
+            if let Some(deadline) = refresh_at {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Ok(StepEvent::AutoRefresh);
+                }
+                if !event::poll(deadline - now)? {
+                    return Ok(StepEvent::AutoRefresh);
+                }
+            }
             let (dirty, step) = handle_event(state, event::read()?);
             if let Some(step) = step {
                 return Ok(step);

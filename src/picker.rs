@@ -709,18 +709,24 @@ async fn execute_attach(
     }
 }
 
+const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+
 fn apply_discovery_event(
     outcome: &mut DiscoveryOutcome,
     state: &mut prompt::PickerState,
     event: ServerDiscoveryEvent,
     still_loading: bool,
+    silent: bool,
 ) {
+    if silent && matches!(event.outcome, ServerProbeOutcome::Failed { .. }) {
+        return;
+    }
     let warning = outcome.apply_event(event);
     state.apply_server_update(
         outcome.choices.clone(),
         outcome.sessions.clone(),
         outcome.server_names(),
-        warning,
+        (!silent).then_some(warning).flatten(),
         still_loading,
     );
 }
@@ -739,14 +745,16 @@ pub async fn run(server_config: &ServerConfig, detach_key: DetachKey) -> Result<
     state.set_loading(initial_stream.pending_names(), false);
     let mut stream: Option<DiscoveryStream<'static>> =
         (!initial_stream.is_empty()).then_some(initial_stream);
-    let mut pending_updates: Vec<ServerDiscoveryEvent> = Vec::new();
+    let mut pending_updates: Vec<(ServerDiscoveryEvent, bool)> = Vec::new();
     let mut initial_pass = true;
+    let mut silent_refresh = false;
+    let mut next_refresh_at: Option<std::time::Instant> = None;
 
     loop {
         if state.is_attach_mode() && !pending_updates.is_empty() {
             let still_loading = stream.is_some();
-            for event in pending_updates.drain(..) {
-                apply_discovery_event(&mut outcome, &mut state, event, still_loading);
+            for (event, silent) in pending_updates.drain(..) {
+                apply_discovery_event(&mut outcome, &mut state, event, still_loading, silent);
             }
             if !still_loading {
                 state.finish_loading();
@@ -763,49 +771,74 @@ pub async fn run(server_config: &ServerConfig, detach_key: DetachKey) -> Result<
             }
         }
 
+        if stream.is_none() && state.is_attach_mode() && next_refresh_at.is_none() {
+            next_refresh_at = Some(std::time::Instant::now() + AUTO_REFRESH_INTERVAL);
+        }
+
         let has_pending = !pending_updates.is_empty();
+        let refresh_at = state.is_attach_mode().then_some(next_refresh_at).flatten();
         let step = match &mut stream {
             Some(active) => screen.step_until(&mut state, active, has_pending).await?,
-            None => screen.step(&mut state, has_pending)?,
+            None => screen.step(&mut state, has_pending, refresh_at)?,
         };
 
         match step {
             prompt::StepEvent::Cancel => return Ok(()),
             prompt::StepEvent::FlushPending => {}
+            prompt::StepEvent::AutoRefresh => {
+                next_refresh_at = None;
+                let next_stream = DiscoveryStream::start(&loaded);
+                silent_refresh = true;
+                stream = (!next_stream.is_empty()).then_some(next_stream);
+            }
             prompt::StepEvent::Discovery(event) => {
                 let done = stream.as_ref().is_none_or(DiscoveryStream::is_empty);
+                let is_silent = silent_refresh;
                 let pending_names = if done {
                     stream = None;
+                    silent_refresh = false;
+                    next_refresh_at = None;
                     Vec::new()
                 } else {
                     stream
                         .as_ref()
                         .map_or_else(Vec::new, DiscoveryStream::pending_names)
                 };
-                state.set_loading(pending_names, !initial_pass);
+                if !is_silent {
+                    state.set_loading(pending_names, !initial_pass);
+                }
                 if state.is_attach_mode() {
-                    apply_discovery_event(&mut outcome, &mut state, event, !done);
-                    if done {
+                    apply_discovery_event(&mut outcome, &mut state, event, !done, is_silent);
+                    if done && !is_silent {
                         state.finish_loading();
                     }
                 } else {
-                    pending_updates.push(event);
+                    pending_updates.push((event, is_silent));
                 }
             }
             prompt::StepEvent::DiscoveryFinished => {
+                let is_silent = silent_refresh;
                 stream = None;
-                state.set_loading(Vec::new(), !initial_pass);
+                silent_refresh = false;
+                next_refresh_at = None;
+                if !is_silent {
+                    state.set_loading(Vec::new(), !initial_pass);
+                }
                 if state.is_attach_mode() {
-                    for event in pending_updates.drain(..) {
-                        apply_discovery_event(&mut outcome, &mut state, event, false);
+                    for (event, silent) in pending_updates.drain(..) {
+                        apply_discovery_event(&mut outcome, &mut state, event, false, silent);
                     }
-                    state.finish_loading();
+                    if !is_silent {
+                        state.finish_loading();
+                    }
                 }
             }
             prompt::StepEvent::Selected(prompt::Selection::Attach(selection)) => {
                 let _ = stream.take();
                 pending_updates.clear();
                 initial_pass = false;
+                silent_refresh = false;
+                next_refresh_at = None;
                 drop(screen);
                 let (error_prefix, server_name, result) =
                     execute_attach(&outcome, selection, detach_key).await;
@@ -826,6 +859,7 @@ pub async fn run(server_config: &ServerConfig, detach_key: DetachKey) -> Result<
             }
             prompt::StepEvent::Selected(prompt::Selection::Rename { target, label }) => {
                 initial_pass = false;
+                next_refresh_at = None;
                 run_manage_op(
                     &mut screen,
                     &mut state,
@@ -839,6 +873,7 @@ pub async fn run(server_config: &ServerConfig, detach_key: DetachKey) -> Result<
             }
             prompt::StepEvent::Selected(prompt::Selection::Kill { target }) => {
                 initial_pass = false;
+                next_refresh_at = None;
                 run_manage_op(
                     &mut screen,
                     &mut state,
@@ -3312,6 +3347,7 @@ mod tests {
                 },
             },
             true,
+            false,
         );
         assert_eq!(outcome.servers.len(), 1);
         assert_eq!(outcome.choices.len(), 1);
@@ -3341,6 +3377,7 @@ mod tests {
                     },
                 },
             },
+            false,
             false,
         );
         assert_eq!(outcome.choices.len(), 2);
@@ -3636,6 +3673,86 @@ mod tests {
                 Ok(app::AttachExit::Cancelled { quit: true }),
             ),
             PostAttach::Quit
+        );
+    }
+
+    #[test]
+    fn silent_auto_refresh_updates_status_and_ignores_transient_failures() {
+        let mut outcome = DiscoveryOutcome::empty();
+        let mut state = prompt::PickerState::new(Vec::new(), Vec::new(), Vec::new());
+        let server = Server {
+            name: "office".to_owned(),
+            address: "https://office.example".parse().unwrap(),
+        };
+
+        // Initial discovery populates the target with "working" status.
+        apply_discovery_event(
+            &mut outcome,
+            &mut state,
+            ServerDiscoveryEvent {
+                slot: 1,
+                outcome: ServerProbeOutcome::Connected {
+                    server: server.clone(),
+                    discovery: ServerDiscovery {
+                        sessions: vec![("s:1".to_owned(), "api".to_owned())],
+                        targets: vec![
+                            test_target(0, 0, "[office] api / 1 claude", "s:1", "b:1")
+                                .with_status(ProgramState::Working, "working claude"),
+                        ],
+                        missing_views: 0,
+                    },
+                },
+            },
+            false,
+            false,
+        );
+        assert_eq!(outcome.choices.len(), 1);
+        assert_eq!(
+            outcome.choices[0].status.as_ref().map(|s| s.state),
+            Some(ProgramState::Working)
+        );
+
+        // A transient failure during silent auto-refresh keeps existing entries and avoids warnings.
+        apply_discovery_event(
+            &mut outcome,
+            &mut state,
+            ServerDiscoveryEvent {
+                slot: 1,
+                outcome: ServerProbeOutcome::Failed {
+                    warning: "office: discovery timed out".to_owned(),
+                },
+            },
+            false,
+            true,
+        );
+        assert_eq!(outcome.choices.len(), 1);
+        assert!(outcome.warnings.is_empty());
+
+        // A subsequent silent refresh updates the agent status to "done" in place.
+        apply_discovery_event(
+            &mut outcome,
+            &mut state,
+            ServerDiscoveryEvent {
+                slot: 1,
+                outcome: ServerProbeOutcome::Connected {
+                    server,
+                    discovery: ServerDiscovery {
+                        sessions: vec![("s:1".to_owned(), "api".to_owned())],
+                        targets: vec![
+                            test_target(0, 0, "[office] api / 1 claude", "s:1", "b:1")
+                                .with_status(ProgramState::Done, "done claude"),
+                        ],
+                        missing_views: 0,
+                    },
+                },
+            },
+            false,
+            true,
+        );
+        assert_eq!(outcome.choices.len(), 1);
+        assert_eq!(
+            outcome.choices[0].status.as_ref().map(|s| s.state),
+            Some(ProgramState::Done)
         );
     }
 }
