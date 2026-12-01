@@ -15,7 +15,7 @@ use crate::config::{self, DISCOVERY_TIME, DetachKey, Server, ServerConfig};
 use crate::discovery::{LocalDiscovery, NO_SERVER_FOUND, probe_local};
 use crate::rex::{BlockRef, ServerAddress, control::Control, proto::ApiError};
 use crate::session;
-use crate::text::{clean_one_line, clean_truncated, truncate_to_columns};
+use crate::text::{clean_one_line, clean_truncated, prefix_to_columns, truncate_to_columns};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProgramStatus {
@@ -51,10 +51,6 @@ pub(super) struct SessionChoice {
 impl SessionChoice {
     pub(super) fn display_name(&self) -> String {
         format!("[{}] {}", self.server_name, self.label)
-    }
-
-    pub(super) fn styled_row(&self, columns: usize) -> Vec<StyledSpan> {
-        styled_label(&self.display_name(), columns)
     }
 }
 
@@ -174,6 +170,7 @@ pub(super) struct Target {
     pub(super) block_raw_label: String,
     pub(super) process: Option<String>,
     label: String,
+    leaf_label: String,
     label_parts: TargetLabel,
     title: String,
     status: Option<ProgramStatus>,
@@ -183,14 +180,15 @@ pub(super) struct Target {
 
 #[derive(Clone)]
 struct TargetLabel {
-    prefix: String,
+    session_prefix: String,
+    index_prefix: String,
     window: Option<String>,
     block: Option<String>,
     fallback: String,
 }
 
 impl TargetLabel {
-    fn format(&self, process: Option<&str>) -> String {
+    fn format_detail(&self, process: Option<&str>) -> String {
         let mut detail = Vec::new();
         if let Some(window) = &self.window {
             detail.push(window.as_str());
@@ -208,10 +206,28 @@ impl TargetLabel {
         if detail.is_empty() && !self.fallback.is_empty() {
             detail.push(self.fallback.as_str());
         }
+        detail.join(" / ")
+    }
+
+    fn format_leaf(&self, process: Option<&str>) -> String {
+        let detail = self.format_detail(process);
         if detail.is_empty() {
-            self.prefix.clone()
+            self.index_prefix.clone()
+        } else if self.index_prefix.is_empty() {
+            detail
         } else {
-            format!("{} {}", self.prefix, detail.join(" / "))
+            format!("{} {detail}", self.index_prefix)
+        }
+    }
+
+    fn format(&self, process: Option<&str>) -> String {
+        let leaf = self.format_leaf(process);
+        if self.session_prefix.is_empty() {
+            leaf
+        } else if leaf.is_empty() {
+            self.session_prefix.clone()
+        } else {
+            format!("{} / {leaf}", self.session_prefix)
         }
     }
 }
@@ -1226,6 +1242,7 @@ fn describe_targets(
         for target in &mut targets {
             if let Some((title, status, process, agent_process)) = details.get(&target.block_id) {
                 target.label = target.label_parts.format(process.as_deref());
+                target.leaf_label = target.label_parts.format_leaf(process.as_deref());
                 target.process.clone_from(process);
                 target.title.clone_from(title);
                 target.status.clone_from(status);
@@ -1362,19 +1379,22 @@ struct TargetSpec<'a> {
     block_number: usize,
     block_label: Option<String>,
     block_raw_label: String,
-    prefix: String,
+    session_prefix: String,
+    index_prefix: String,
     fallback: String,
 }
 
 impl Target {
     fn from_spec(spec: TargetSpec<'_>) -> Self {
         let label_parts = TargetLabel {
-            prefix: spec.prefix,
+            session_prefix: spec.session_prefix,
+            index_prefix: spec.index_prefix,
             window: spec.window_label.clone(),
             block: spec.block_label.clone(),
             fallback: spec.fallback,
         };
         let label = label_parts.format(None);
+        let leaf_label = label_parts.format_leaf(None);
         Self {
             server_index: 0,
             session_index: spec.session_index,
@@ -1388,6 +1408,7 @@ impl Target {
             block_raw_label: spec.block_raw_label,
             process: None,
             label,
+            leaf_label,
             label_parts,
             title: String::new(),
             status: None,
@@ -1434,6 +1455,12 @@ impl Target {
     }
 
     #[cfg(test)]
+    pub(super) fn with_title(mut self, title: &str) -> Self {
+        self.title = title.to_owned();
+        self
+    }
+
+    #[cfg(test)]
     pub(super) fn with_agent_process(mut self, agent_process: bool) -> Self {
         self.agent_process = agent_process;
         self
@@ -1467,7 +1494,8 @@ fn targets(
                     block_number: split_index + 1,
                     block_label: custom_block_label(&block.label),
                     block_raw_label: clean_one_line(&block.label),
-                    prefix: format!("{session} / {number}.{}", split_index + 1),
+                    session_prefix: session.clone(),
+                    index_prefix: format!("{number}.{}", split_index + 1),
                     fallback: label_or_id(&block.label, &block.id),
                 }));
             }
@@ -1495,7 +1523,8 @@ fn targets(
                 block_number: 1,
                 block_label: custom_block_label(block_label_str),
                 block_raw_label,
-                prefix: format!("{session} / {number}"),
+                session_prefix: session.clone(),
+                index_prefix: number.to_string(),
                 fallback,
             }));
         }
@@ -1643,12 +1672,208 @@ impl Target {
         spans
     }
 
+    fn tree_left_width(&self, prefix_width: usize) -> usize {
+        let mut width = prefix_width + self.leaf_label.width();
+        if !self.title.is_empty() {
+            width += " — ".width() + self.title.width();
+        }
+        width
+    }
+
+    pub(super) fn styled_tree_row(&self, prefix: &str, columns: usize) -> Vec<StyledSpan> {
+        if columns == 0 {
+            return Vec::new();
+        }
+        let prefix_w = prefix.width();
+        if prefix_w >= columns {
+            let visible = prefix_to_columns(prefix, columns);
+            return if visible.is_empty() {
+                Vec::new()
+            } else {
+                vec![StyledSpan {
+                    role: StyleRole::Separator,
+                    text: visible,
+                    search_offset: None,
+                }]
+            };
+        }
+
+        let mut spans = vec![StyledSpan {
+            role: StyleRole::Separator,
+            text: prefix.to_owned(),
+            search_offset: None,
+        }];
+
+        let gap = 2usize;
+        let status_layout = self.status.as_ref().and_then(|status| {
+            let status_w = status.summary.width();
+            if status_w == 0 || columns < prefix_w + 12 {
+                return None;
+            }
+            let min_left = (columns / 2).max(prefix_w + 8);
+            let left_floor = self.tree_left_width(prefix_w).min(min_left);
+            let max_status_w = columns.saturating_sub(left_floor + gap);
+            let status_budget = status_w.min(max_status_w);
+            if status_budget < 2 {
+                return None;
+            }
+            let (visible, truncated) = truncate_to_columns(&status.summary, status_budget);
+            let ellipsis_w = '…'.width().unwrap_or(1);
+            let rendered_w = visible.width() + if truncated { ellipsis_w } else { 0 };
+            if rendered_w == 0 || rendered_w + gap + prefix_w >= columns {
+                return None;
+            }
+            Some((status.state, visible, truncated, rendered_w))
+        });
+
+        let left_budget = match &status_layout {
+            Some((_, _, _, rendered_status_w)) => columns
+                .saturating_sub(rendered_status_w + gap)
+                .saturating_sub(prefix_w),
+            None => columns.saturating_sub(prefix_w),
+        };
+        let rendered_left =
+            prefix_w + push_tree_left(&mut spans, &self.leaf_label, &self.title, left_budget);
+
+        if let Some((state, visible, truncated, rendered_status_w)) = status_layout {
+            let pad = columns.saturating_sub(rendered_left + rendered_status_w);
+            if pad > 0 {
+                spans.push(StyledSpan {
+                    role: StyleRole::Separator,
+                    text: " ".repeat(pad),
+                    search_offset: None,
+                });
+            }
+            if !visible.is_empty() {
+                spans.push(StyledSpan {
+                    role: StyleRole::Status(state),
+                    text: visible,
+                    search_offset: None,
+                });
+            }
+            if truncated {
+                spans.push(StyledSpan {
+                    role: StyleRole::Status(state),
+                    text: "…".to_owned(),
+                    search_offset: None,
+                });
+            }
+        }
+
+        spans
+    }
+
     #[cfg(test)]
     fn row(&self, columns: usize) -> String {
         self.styled_row(columns)
             .into_iter()
             .map(|span| span.text)
             .collect()
+    }
+}
+
+pub(super) fn styled_tree_session_row(
+    session_name: &str,
+    is_last: bool,
+    columns: usize,
+) -> Vec<StyledSpan> {
+    if columns == 0 {
+        return Vec::new();
+    }
+    let connector = if is_last { "└─ " } else { "├─ " };
+    let conn_w = connector.width();
+    if conn_w >= columns {
+        let visible = prefix_to_columns(connector, columns);
+        return if visible.is_empty() {
+            Vec::new()
+        } else {
+            vec![StyledSpan {
+                role: StyleRole::Separator,
+                text: visible,
+                search_offset: None,
+            }]
+        };
+    }
+    let mut spans = vec![StyledSpan {
+        role: StyleRole::Separator,
+        text: connector.to_owned(),
+        search_offset: None,
+    }];
+    let (visible, truncated) = truncate_to_columns(session_name, columns - conn_w);
+    if !visible.is_empty() {
+        spans.push(StyledSpan {
+            role: StyleRole::Label,
+            text: visible,
+            search_offset: None,
+        });
+    }
+    if truncated {
+        spans.push(StyledSpan {
+            role: StyleRole::Label,
+            text: "…".to_owned(),
+            search_offset: None,
+        });
+    }
+    spans
+}
+
+fn push_tree_left(
+    spans: &mut Vec<StyledSpan>,
+    leaf_label: &str,
+    title: &str,
+    budget: usize,
+) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    let label_w = leaf_label.width();
+    let sep = " — ";
+    let sep_w = sep.width();
+    let ellipsis_w = '…'.width().unwrap_or(1);
+
+    if !title.is_empty() && label_w + sep_w + title.width() <= budget {
+        push_label_spans(spans, leaf_label, 0, false);
+        spans.push(StyledSpan {
+            role: StyleRole::Separator,
+            text: sep.to_owned(),
+            search_offset: None,
+        });
+        spans.push(StyledSpan {
+            role: StyleRole::Title,
+            text: title.to_owned(),
+            search_offset: None,
+        });
+        label_w + sep_w + title.width()
+    } else if !title.is_empty() && label_w + sep_w + ellipsis_w < budget {
+        push_label_spans(spans, leaf_label, 0, false);
+        spans.push(StyledSpan {
+            role: StyleRole::Separator,
+            text: sep.to_owned(),
+            search_offset: None,
+        });
+        let title_budget = budget - label_w - sep_w;
+        let (visible, truncated) = truncate_to_columns(title, title_budget);
+        let vis_w = visible.width();
+        if !visible.is_empty() {
+            spans.push(StyledSpan {
+                role: StyleRole::Title,
+                text: visible,
+                search_offset: None,
+            });
+        }
+        if truncated {
+            spans.push(StyledSpan {
+                role: StyleRole::Title,
+                text: "…".to_owned(),
+                search_offset: None,
+            });
+        }
+        label_w + sep_w + vis_w + if truncated { ellipsis_w } else { 0 }
+    } else {
+        let (visible, truncated) = truncate_to_columns(leaf_label, budget);
+        let vis_w = visible.width();
+        push_label_spans(spans, &visible, 0, truncated);
+        vis_w + if truncated { ellipsis_w } else { 0 }
     }
 }
 
@@ -1715,20 +1940,38 @@ fn push_label_spans(
     }
 }
 
-pub(super) fn styled_scope_row(
+pub(super) fn styled_tree_manage_row(
+    prefix: &str,
     tag: &str,
-    target: &str,
+    label: &str,
     detail: &str,
     columns: usize,
 ) -> Vec<StyledSpan> {
     if columns == 0 {
         return Vec::new();
     }
-    let ellipsis_width = '…'.width().unwrap_or(1);
-    let mut spans = Vec::new();
-    let tag_width = tag.width();
-    if tag_width >= columns {
-        let (visible, truncated) = truncate_to_columns(tag, columns);
+    let prefix_w = prefix.width();
+    if prefix_w >= columns {
+        let visible = prefix_to_columns(prefix, columns);
+        return if visible.is_empty() {
+            Vec::new()
+        } else {
+            vec![StyledSpan {
+                role: StyleRole::Separator,
+                text: visible,
+                search_offset: None,
+            }]
+        };
+    }
+
+    let mut spans = vec![StyledSpan {
+        role: StyleRole::Separator,
+        text: prefix.to_owned(),
+        search_offset: None,
+    }];
+    let tag_w = tag.width();
+    if prefix_w + tag_w >= columns {
+        let (visible, truncated) = truncate_to_columns(tag, columns - prefix_w);
         if !visible.is_empty() {
             spans.push(StyledSpan {
                 role: StyleRole::Title,
@@ -1751,30 +1994,65 @@ pub(super) fn styled_scope_row(
         text: tag.to_owned(),
         search_offset: None,
     });
-    let remaining = columns - tag_width;
 
-    let target_width = target.width();
-    if !detail.is_empty() && target_width + 1 + detail.width() <= remaining {
-        push_label_spans(&mut spans, target, 0, false);
-        spans.push(StyledSpan {
-            role: StyleRole::Title,
-            text: format!(" {detail}"),
-            search_offset: None,
-        });
-    } else if !detail.is_empty() && target_width + 1 + ellipsis_width < remaining {
-        push_label_spans(&mut spans, target, 0, false);
-        let (visible, _) = truncate_to_columns(detail, remaining - target_width - 1);
-        if !visible.is_empty() {
+    let fixed_w = prefix_w + tag_w;
+    let gap = 2usize;
+    let ellipsis_w = '…'.width().unwrap_or(1);
+    let detail_layout = (!detail.is_empty() && columns >= fixed_w + 6)
+        .then(|| {
+            let detail_w = detail.width();
+            let min_left = (columns / 2).max(fixed_w + 6);
+            let left_floor = (fixed_w + label.width()).min(min_left);
+            let max_detail_w = columns.saturating_sub(left_floor + gap);
+            let detail_budget = detail_w.min(max_detail_w);
+            if detail_budget < 2 {
+                return None;
+            }
+            let (visible, truncated) = truncate_to_columns(detail, detail_budget);
+            let rendered_w = visible.width() + if truncated { ellipsis_w } else { 0 };
+            if rendered_w == 0 || rendered_w + gap + fixed_w >= columns {
+                return None;
+            }
+            Some((visible, truncated, rendered_w))
+        })
+        .flatten();
+
+    let label_budget = match &detail_layout {
+        Some((_, _, rendered_detail_w)) => columns
+            .saturating_sub(rendered_detail_w + gap)
+            .saturating_sub(fixed_w),
+        None => columns.saturating_sub(fixed_w),
+    };
+    let (visible_label, label_truncated) = truncate_to_columns(label, label_budget);
+    let rendered_left =
+        fixed_w + visible_label.width() + if label_truncated { ellipsis_w } else { 0 };
+    push_label_spans(&mut spans, &visible_label, 0, label_truncated);
+
+    if let Some((visible, truncated, rendered_detail_w)) = detail_layout {
+        let pad = columns.saturating_sub(rendered_left + rendered_detail_w);
+        if pad > 0 {
             spans.push(StyledSpan {
-                role: StyleRole::Title,
-                text: format!(" {visible}…"),
+                role: StyleRole::Separator,
+                text: " ".repeat(pad),
                 search_offset: None,
             });
         }
-    } else {
-        let (visible, truncated) = truncate_to_columns(target, remaining);
-        push_label_spans(&mut spans, &visible, 0, truncated);
+        if !visible.is_empty() {
+            spans.push(StyledSpan {
+                role: StyleRole::Title,
+                text: visible,
+                search_offset: None,
+            });
+        }
+        if truncated {
+            spans.push(StyledSpan {
+                role: StyleRole::Title,
+                text: "…".to_owned(),
+                search_offset: None,
+            });
+        }
     }
+
     spans
 }
 
@@ -1839,6 +2117,11 @@ pub(super) fn test_target_full(
     block_raw_label: &str,
     process: Option<&str>,
 ) -> Target {
+    let (session_prefix, index_prefix) = label
+        .split_once(" / ")
+        .map_or((String::new(), label.to_owned()), |(session, rest)| {
+            (session.to_owned(), rest.to_owned())
+        });
     Target {
         server_index,
         session_index,
@@ -1852,8 +2135,10 @@ pub(super) fn test_target_full(
         block_raw_label: block_raw_label.to_owned(),
         process: process.map(str::to_owned),
         label: label.to_owned(),
+        leaf_label: index_prefix.clone(),
         label_parts: TargetLabel {
-            prefix: label.to_owned(),
+            session_prefix,
+            index_prefix,
             window: window_label.map(str::to_owned),
             block: block_label.map(str::to_owned),
             fallback: String::new(),
@@ -1879,6 +2164,11 @@ mod tests {
                 summary: status.to_owned(),
             })
         };
+        let (session_prefix, index_prefix) = label
+            .split_once(" / ")
+            .map_or((String::new(), label.to_owned()), |(session, rest)| {
+                (session.to_owned(), rest.to_owned())
+            });
         Target {
             server_index: 0,
             session_index: 0,
@@ -1892,8 +2182,10 @@ mod tests {
             block_raw_label: "shell".to_owned(),
             process: None,
             label: label.to_owned(),
+            leaf_label: index_prefix.clone(),
             label_parts: TargetLabel {
-                prefix: label.to_owned(),
+                session_prefix,
+                index_prefix,
                 window: None,
                 block: None,
                 fallback: String::new(),

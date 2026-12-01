@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{self, Write};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
     ManageScope, ManageTarget, ProgramState, SessionChoice, StyleRole, StyledSpan, Target,
-    format_warnings_summary, styled_scope_row, styled_server_row,
+    format_warnings_summary, styled_server_row, styled_tree_manage_row, styled_tree_session_row,
 };
 use crate::config::DetachKey;
 use crate::text::truncate_with_ellipsis;
@@ -197,7 +197,8 @@ const SCOPE_COLUMN_WIDTH: usize = 9;
 
 struct ManageChoice {
     target: ManageTarget,
-    display: String,
+    server_name: String,
+    leaf_label: String,
     detail: String,
     initial_label: String,
 }
@@ -244,6 +245,7 @@ pub(super) struct PickerState {
     matches: Vec<(usize, Vec<usize>)>,
     attach_selected: usize,
     attach_first: usize,
+    attach_tree_first: usize,
     view: AttachView,
     mode: Mode,
     feedback: Option<Feedback>,
@@ -272,6 +274,7 @@ impl PickerState {
             matches: Vec::new(),
             attach_selected: 0,
             attach_first: 0,
+            attach_tree_first: 0,
             view: AttachView::All,
             mode: Mode::Attach,
             feedback: None,
@@ -502,13 +505,45 @@ impl PickerState {
                     })
             })
             .collect();
-        ranked.sort_unstable_by_key(|&(score, status_rank, index, _)| (score, status_rank, index));
+        if agents_only && pattern.is_empty() {
+            // Group by host and session for the tree view while floating the
+            // highest-priority host, session, and agent to the top.
+            let mut host_rank: HashMap<usize, u8> = HashMap::new();
+            let mut session_rank: HashMap<usize, u8> = HashMap::new();
+            for &(_, status_rank, index, _) in &ranked {
+                let target = &self.targets[index];
+                host_rank
+                    .entry(target.server_index)
+                    .and_modify(|rank| *rank = (*rank).min(status_rank))
+                    .or_insert(status_rank);
+                session_rank
+                    .entry(target.session_index)
+                    .and_modify(|rank| *rank = (*rank).min(status_rank))
+                    .or_insert(status_rank);
+            }
+            ranked.sort_unstable_by_key(|&(_, status_rank, index, _)| {
+                let target = &self.targets[index];
+                (
+                    host_rank[&target.server_index],
+                    target.server_index,
+                    session_rank[&target.session_index],
+                    target.session_index,
+                    status_rank,
+                    index,
+                )
+            });
+        } else {
+            ranked.sort_unstable_by_key(|&(score, status_rank, index, _)| {
+                (score, status_rank, index)
+            });
+        }
         self.matches = ranked
             .into_iter()
             .map(|(_, _, index, indices)| (index, indices))
             .collect();
         self.attach_selected = 0;
         self.attach_first = 0;
+        self.attach_tree_first = 0;
     }
 
     fn default_server_index(&self) -> usize {
@@ -551,7 +586,8 @@ impl PickerState {
                         session_id: session.session_id.clone(),
                         scope: ManageScope::Session,
                     },
-                    display: session.display_name(),
+                    server_name: session.server_name.clone(),
+                    leaf_label: session.label.clone(),
                     detail: "(no windows)".to_owned(),
                     initial_label: session.label.clone(),
                 })
@@ -562,7 +598,6 @@ impl PickerState {
         let &(target_index, _) = self.matches.get(self.attach_selected)?;
         let target = &self.targets[target_index];
         let session = &self.sessions[target.session_index];
-        let session_display = session.display_name();
         let (win_count, blk_count) = self.session_counts(target.session_index);
 
         let session_detail = if for_kill {
@@ -575,9 +610,9 @@ impl PickerState {
             String::new()
         };
 
-        let window_display = match &target.window_label {
-            Some(label) => format!("{session_display} / {} {label}", target.window_number),
-            None => format!("{session_display} / {}", target.window_number),
+        let window_leaf = match &target.window_label {
+            Some(label) => format!("{} {label}", target.window_number),
+            None => target.window_number.to_string(),
         };
         let window_detail = if for_kill {
             format!(
@@ -599,9 +634,9 @@ impl PickerState {
             .as_deref()
             .or(target.process.as_deref())
             .or((!target.block_raw_label.is_empty()).then_some(target.block_raw_label.as_str()));
-        let block_display = match block_name {
-            Some(name) => format!("{session_display} / {block_index_text} {name}"),
-            None => format!("{session_display} / {block_index_text}"),
+        let block_leaf = match block_name {
+            Some(name) => format!("{block_index_text} {name}"),
+            None => block_index_text,
         };
         let block_detail = if for_kill && target.window_block_count == 1 {
             "(closes window)".to_owned()
@@ -616,7 +651,8 @@ impl PickerState {
                     session_id: target.session_id.clone(),
                     scope: ManageScope::Session,
                 },
-                display: session_display,
+                server_name: session.server_name.clone(),
+                leaf_label: session.label.clone(),
                 detail: session_detail,
                 initial_label: session.label.clone(),
             },
@@ -626,7 +662,8 @@ impl PickerState {
                     session_id: target.session_id.clone(),
                     scope: ManageScope::Window(target.window_id.clone()),
                 },
-                display: window_display,
+                server_name: session.server_name.clone(),
+                leaf_label: window_leaf,
                 detail: window_detail,
                 initial_label: target.window_label.clone().unwrap_or_default(),
             },
@@ -636,31 +673,43 @@ impl PickerState {
                     session_id: target.session_id.clone(),
                     scope: ManageScope::Block(target.block_id.clone()),
                 },
-                display: block_display,
+                server_name: session.server_name.clone(),
+                leaf_label: block_leaf,
                 detail: block_detail,
                 initial_label: target.block_label.clone().unwrap_or_default(),
             },
         ];
 
         // Also include any empty sessions so they remain manageable even when
-        // other sessions have open windows.
+        // other sessions have open windows. Keep empty sessions on the target's
+        // server right after it so each host stays under a single tree header.
+        let mut same_server_empty = Vec::new();
+        let mut other_server_empty = Vec::new();
         for (idx, other) in self.sessions.iter().enumerate() {
             if idx == target.session_index {
                 continue;
             }
             if !self.targets.iter().any(|t| t.session_index == idx) {
-                choices.push(ManageChoice {
+                let choice = ManageChoice {
                     target: ManageTarget {
                         server_index: other.server_index,
                         session_id: other.session_id.clone(),
                         scope: ManageScope::Session,
                     },
-                    display: other.display_name(),
+                    server_name: other.server_name.clone(),
+                    leaf_label: other.label.clone(),
                     detail: "(no windows)".to_owned(),
                     initial_label: other.label.clone(),
-                });
+                };
+                if other.server_index == target.server_index {
+                    same_server_empty.push(choice);
+                } else {
+                    other_server_empty.push(choice);
+                }
             }
         }
+        choices.extend(same_server_empty);
+        choices.extend(other_server_empty);
 
         let default_selected = if target.window_block_count > 1 { 2 } else { 1 };
         Some((choices, default_selected))
@@ -1016,6 +1065,7 @@ impl PickerState {
 
         let (prompt, displayed, offset, prompt_color) = match &mut self.mode {
             Mode::Attach => {
+                let use_tree = self.attach_input.text().is_empty();
                 self.attach_first =
                     scroll_first(self.attach_first, self.attach_selected, list_rows);
                 if rows > 1 && width > 2 {
@@ -1042,6 +1092,51 @@ impl PickerState {
                         let hint = "No active agents — press Ctrl-G or Esc to show all panes";
                         queue!(out, MoveTo(0, 1))?;
                         render_hint(out, hint, width - 2)?;
+                    } else if use_tree {
+                        let tree_lines = build_tree_lines(
+                            &self.matches,
+                            &self.targets,
+                            &self.sessions,
+                            &self.servers,
+                        );
+                        self.attach_tree_first = scroll_tree_first(
+                            self.attach_tree_first,
+                            &tree_lines,
+                            self.attach_selected,
+                            list_rows,
+                        );
+                        for (line, entry) in tree_lines
+                            .iter()
+                            .skip(self.attach_tree_first)
+                            .take(list_rows)
+                            .enumerate()
+                        {
+                            queue!(out, MoveTo(0, (line + 1) as u16))?;
+                            match entry {
+                                TreeLine::Host { name } => {
+                                    let spans = styled_server_row(name, width - 2);
+                                    render_row(out, &spans, &[], false, use_color)?;
+                                }
+                                TreeLine::Session {
+                                    name,
+                                    is_last_in_host,
+                                } => {
+                                    let spans =
+                                        styled_tree_session_row(name, *is_last_in_host, width - 2);
+                                    render_row(out, &spans, &[], false, use_color)?;
+                                }
+                                TreeLine::Target {
+                                    match_pos,
+                                    target_index,
+                                    prefix,
+                                } => {
+                                    let active = *match_pos == self.attach_selected;
+                                    let spans = self.targets[*target_index]
+                                        .styled_tree_row(prefix, width - 2);
+                                    render_row(out, &spans, &[], active, use_color)?;
+                                }
+                            }
+                        }
                     } else {
                         for (line, &(index, ref indices)) in self
                             .matches
@@ -1145,23 +1240,17 @@ impl PickerState {
                 input,
             } => {
                 let session_label = self.sessions[*session_index].display_name();
-                render_create_mode(
+                render_new_window_mode(
                     out,
                     &self.sessions,
                     *session_index,
                     first,
                     input,
-                    CreatePromptCopy {
-                        noun: "window",
-                        prep: "in",
-                        container_noun: "session",
-                        container_display: &session_label,
-                    },
+                    &session_label,
                     rows,
                     width,
                     list_rows,
                     use_color,
-                    |session, cols| session.styled_row(cols),
                 )?
             }
             Mode::Rename {
@@ -1171,12 +1260,11 @@ impl PickerState {
                 input,
                 ..
             } => {
-                *first = scroll_first(*first, *selected, list_rows);
                 if rows > 1 && width > 2 {
                     let rendered = render_manage_choices(
                         out,
                         choices,
-                        *first,
+                        first,
                         *selected,
                         list_rows,
                         width - 2,
@@ -1212,12 +1300,11 @@ impl PickerState {
                 selected,
                 first,
             } => {
-                *first = scroll_first(*first, *selected, list_rows);
                 if rows > 1 && width > 2 {
                     let _ = render_manage_choices(
                         out,
                         choices,
-                        *first,
+                        first,
                         *selected,
                         list_rows,
                         width - 2,
@@ -1296,11 +1383,81 @@ fn render_create_mode<T>(
             )?;
         }
     }
+    let prompt = create_mode_prompt(width, items.len() > 1, copy);
+    let (displayed, offset) = input.visible(width.saturating_sub(prompt.width()));
+    Ok((prompt, displayed, offset, Color::DarkCyan))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_new_window_mode(
+    out: &mut impl Write,
+    sessions: &[SessionChoice],
+    selected: usize,
+    first: &mut usize,
+    input: &TextInput,
+    session_label: &str,
+    rows: u16,
+    width: usize,
+    list_rows: usize,
+    use_color: bool,
+) -> io::Result<(String, String, usize, Color)> {
+    if rows > 1 && width > 2 {
+        if sessions.len() > 1 {
+            let tree_lines = build_session_tree_lines(sessions);
+            *first = scroll_tree_rows(
+                *first,
+                &tree_lines,
+                list_rows,
+                |line| matches!(line, SessionTreeLine::Session { .. }),
+                |line| matches!(line, SessionTreeLine::Session { index, .. } if *index == selected),
+            );
+            for (line, entry) in tree_lines.iter().skip(*first).take(list_rows).enumerate() {
+                queue!(out, MoveTo(0, (line + 1) as u16))?;
+                match entry {
+                    SessionTreeLine::Host { name } => {
+                        let spans = styled_server_row(name, width - 2);
+                        render_row(out, &spans, &[], false, use_color)?;
+                    }
+                    SessionTreeLine::Session {
+                        index,
+                        name,
+                        is_last,
+                    } => {
+                        let active = *index == selected;
+                        let spans = styled_tree_session_row(name, *is_last, width - 2);
+                        render_row(out, &spans, &[], active, use_color)?;
+                    }
+                }
+            }
+        } else {
+            queue!(out, MoveTo(0, 1))?;
+            render_hint(
+                out,
+                "Type a window name, or press Enter for a default name",
+                width - 2,
+            )?;
+        }
+    }
+    let prompt = create_mode_prompt(
+        width,
+        sessions.len() > 1,
+        CreatePromptCopy {
+            noun: "window",
+            prep: "in",
+            container_noun: "session",
+            container_display: session_label,
+        },
+    );
+    let (displayed, offset) = input.visible(width.saturating_sub(prompt.width()));
+    Ok((prompt, displayed, offset, Color::DarkCyan))
+}
+
+fn create_mode_prompt(width: usize, has_multiple: bool, copy: CreatePromptCopy<'_>) -> String {
     let noun = copy.noun;
     let prep = copy.prep;
     let container = copy.container_display;
     let fallback = format!("New {noun}> ");
-    let prompt = if items.len() > 1 {
+    if has_multiple {
         let full = format!(
             "New {noun} name {prep} {container} (Tab: {}, Esc: back)> ",
             copy.container_noun
@@ -1313,27 +1470,48 @@ fn render_create_mode<T>(
         let medium = format!("New {noun} name {prep} {container}> ");
         let short = format!("New {noun} name> ");
         choose_prompt(width, &[&full, &medium, &short, &fallback]).to_owned()
-    };
-    let (displayed, offset) = input.visible(width.saturating_sub(prompt.width()));
-    Ok((prompt, displayed, offset, Color::DarkCyan))
+    }
 }
 
 fn render_manage_choices(
     out: &mut impl Write,
     choices: &[ManageChoice],
-    first: usize,
+    first: &mut usize,
     selected: usize,
     list_rows: usize,
     max_width: usize,
     use_color: bool,
 ) -> io::Result<usize> {
+    let tree_lines = build_manage_tree_lines(choices);
+    *first = scroll_tree_rows(
+        *first,
+        &tree_lines,
+        list_rows,
+        |line| matches!(line, ManageTreeLine::Choice { .. }),
+        |line| matches!(line, ManageTreeLine::Choice { index, .. } if *index == selected),
+    );
     let mut rendered = 0;
-    for (line, choice) in choices.iter().skip(first).take(list_rows).enumerate() {
-        let active = first + line == selected;
+    for (line, entry) in tree_lines.iter().skip(*first).take(list_rows).enumerate() {
         queue!(out, MoveTo(0, (line + 1) as u16))?;
-        let tag = format!("{:<SCOPE_COLUMN_WIDTH$}", choice.target.scope.label());
-        let spans = styled_scope_row(&tag, &choice.display, &choice.detail, max_width);
-        render_row(out, &spans, &[], active, use_color)?;
+        match entry {
+            ManageTreeLine::Host { name } => {
+                let spans = styled_server_row(name, max_width);
+                render_row(out, &spans, &[], false, use_color)?;
+            }
+            ManageTreeLine::Choice { index, prefix } => {
+                let active = *index == selected;
+                let choice = &choices[*index];
+                let tag = format!("{:<SCOPE_COLUMN_WIDTH$}", choice.target.scope.label());
+                let spans = styled_tree_manage_row(
+                    prefix,
+                    &tag,
+                    &choice.leaf_label,
+                    &choice.detail,
+                    max_width,
+                );
+                render_row(out, &spans, &[], active, use_color)?;
+            }
+        }
         rendered += 1;
     }
     Ok(rendered)
@@ -1365,6 +1543,205 @@ fn format_loading(servers: &[String], is_refresh: bool) -> String {
 
 fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
     if count == 1 { singular } else { plural }
+}
+
+enum TreeLine {
+    Host {
+        name: String,
+    },
+    Session {
+        name: String,
+        is_last_in_host: bool,
+    },
+    Target {
+        match_pos: usize,
+        target_index: usize,
+        prefix: &'static str,
+    },
+}
+
+fn build_tree_lines(
+    matches: &[(usize, Vec<usize>)],
+    targets: &[Target],
+    sessions: &[SessionChoice],
+    servers: &[String],
+) -> Vec<TreeLine> {
+    let mut lines = Vec::new();
+    let mut i = 0;
+    while i < matches.len() {
+        let server_index = targets[matches[i].0].server_index;
+        let host_start = i;
+        while i < matches.len() && targets[matches[i].0].server_index == server_index {
+            i += 1;
+        }
+        let host_end = i;
+        let host_name = servers.get(server_index).cloned().unwrap_or_default();
+        lines.push(TreeLine::Host { name: host_name });
+
+        let mut j = host_start;
+        while j < host_end {
+            let session_index = targets[matches[j].0].session_index;
+            let session_start = j;
+            while j < host_end && targets[matches[j].0].session_index == session_index {
+                j += 1;
+            }
+            let session_end = j;
+            let is_last_session = session_end == host_end;
+            let session_name = sessions
+                .get(session_index)
+                .map(|session| session.label.clone())
+                .unwrap_or_default();
+            lines.push(TreeLine::Session {
+                name: session_name,
+                is_last_in_host: is_last_session,
+            });
+
+            for (pos, &(target_index, _)) in matches[session_start..session_end].iter().enumerate()
+            {
+                let match_pos = session_start + pos;
+                let is_last_target = match_pos + 1 == session_end;
+                let prefix = match (is_last_session, is_last_target) {
+                    (false, false) => "│  ├─ ",
+                    (false, true) => "│  └─ ",
+                    (true, false) => "   ├─ ",
+                    (true, true) => "   └─ ",
+                };
+                lines.push(TreeLine::Target {
+                    match_pos,
+                    target_index,
+                    prefix,
+                });
+            }
+        }
+    }
+    lines
+}
+
+enum SessionTreeLine {
+    Host {
+        name: String,
+    },
+    Session {
+        index: usize,
+        name: String,
+        is_last: bool,
+    },
+}
+
+fn build_session_tree_lines(sessions: &[SessionChoice]) -> Vec<SessionTreeLine> {
+    let mut lines = Vec::new();
+    let mut i = 0;
+    while i < sessions.len() {
+        let server_index = sessions[i].server_index;
+        let host_start = i;
+        while i < sessions.len() && sessions[i].server_index == server_index {
+            i += 1;
+        }
+        let host_end = i;
+        lines.push(SessionTreeLine::Host {
+            name: sessions[host_start].server_name.clone(),
+        });
+        for (index, session) in sessions.iter().enumerate().take(host_end).skip(host_start) {
+            lines.push(SessionTreeLine::Session {
+                index,
+                name: session.label.clone(),
+                is_last: index + 1 == host_end,
+            });
+        }
+    }
+    lines
+}
+
+enum ManageTreeLine {
+    Host { name: String },
+    Choice { index: usize, prefix: &'static str },
+}
+
+fn build_manage_tree_lines(choices: &[ManageChoice]) -> Vec<ManageTreeLine> {
+    let mut lines = Vec::new();
+    let mut i = 0;
+    while i < choices.len() {
+        let server_index = choices[i].target.server_index;
+        let host_start = i;
+        while i < choices.len() && choices[i].target.server_index == server_index {
+            i += 1;
+        }
+        let host_end = i;
+        lines.push(ManageTreeLine::Host {
+            name: choices[host_start].server_name.clone(),
+        });
+
+        let mut session_starts = Vec::new();
+        for (idx, choice) in choices.iter().enumerate().take(host_end).skip(host_start) {
+            if matches!(choice.target.scope, ManageScope::Session) || idx == host_start {
+                session_starts.push(idx);
+            }
+        }
+        for (group_idx, &group_start) in session_starts.iter().enumerate() {
+            let group_end = session_starts
+                .get(group_idx + 1)
+                .copied()
+                .unwrap_or(host_end);
+            let is_last_session = group_idx + 1 == session_starts.len();
+            for (choice_idx, choice) in choices.iter().enumerate().take(group_end).skip(group_start)
+            {
+                let prefix = match (&choice.target.scope, is_last_session) {
+                    (ManageScope::Session, false) => "├─ ",
+                    (ManageScope::Session, true) => "└─ ",
+                    (ManageScope::Window(_), false) => "│  └─ ",
+                    (ManageScope::Window(_), true) => "   └─ ",
+                    (ManageScope::Block(_), false) => "│     └─ ",
+                    (ManageScope::Block(_), true) => "      └─ ",
+                };
+                lines.push(ManageTreeLine::Choice {
+                    index: choice_idx,
+                    prefix,
+                });
+            }
+        }
+    }
+    lines
+}
+
+fn scroll_tree_rows<T>(
+    mut first: usize,
+    lines: &[T],
+    visible: usize,
+    is_selectable: impl Fn(&T) -> bool,
+    is_selected: impl Fn(&T) -> bool,
+) -> usize {
+    if visible == 0 || lines.len() <= visible {
+        return 0;
+    }
+    let Some(sel_row) = lines.iter().position(is_selected) else {
+        return 0;
+    };
+    let mut group_start = sel_row;
+    while group_start > 0 && !is_selectable(&lines[group_start - 1]) {
+        group_start -= 1;
+    }
+    if sel_row >= first + visible {
+        first = (sel_row + 1).saturating_sub(visible);
+    }
+    if group_start < first {
+        first = group_start.max((sel_row + 1).saturating_sub(visible));
+    }
+    first.min(lines.len().saturating_sub(visible))
+}
+
+fn scroll_tree_first(
+    first: usize,
+    lines: &[TreeLine],
+    selected_match: usize,
+    visible: usize,
+) -> usize {
+    scroll_tree_rows(
+        first,
+        lines,
+        visible,
+        |line| matches!(line, TreeLine::Target { .. }),
+        |line| matches!(line, TreeLine::Target { match_pos, .. } if *match_pos == selected_match),
+    )
 }
 
 fn scroll_first(first: usize, selected: usize, visible: usize) -> usize {
@@ -2765,9 +3142,10 @@ mod tests {
         );
         assert_eq!(state.view, AttachView::Agents);
 
-        // Excludes plain zsh (0); sorts blocked(6), error(5), working(4, 7), done(3), idle(2), none(1).
+        // Excludes plain zsh (0); groups by host and session sorted by highest attention priority:
+        // office/api (blocked 6, working 4, done 3), then local/work (error 5, working 7, idle 2, none 1).
         let ordered: Vec<usize> = state.matches.iter().map(|&(idx, _)| idx).collect();
-        assert_eq!(ordered, vec![6, 5, 4, 7, 3, 2, 1]);
+        assert_eq!(ordered, vec![6, 4, 3, 5, 7, 2, 1]);
 
         // Agents prompt renders distinctly.
         let mut buf = Vec::new();
@@ -2798,14 +3176,14 @@ mod tests {
             state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
             None
         );
-        // Move down to error agent (index 5).
+        // Move down to working agent in office (index 4).
         assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
-        assert_eq!(state.matches[state.attach_selected].0, 5);
+        assert_eq!(state.matches[state.attach_selected].0, 4);
 
-        // Esc from Agents returns to All view and keeps index 5 selected.
+        // Esc from Agents returns to All view and keeps index 4 selected.
         assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
         assert_eq!(state.view, AttachView::All);
-        assert_eq!(state.matches[state.attach_selected].0, 5);
+        assert_eq!(state.matches[state.attach_selected].0, 4);
 
         // Ctrl-G from All while highlighting an agent keeps it selected in Agents.
         assert_eq!(
@@ -2813,7 +3191,7 @@ mod tests {
             None
         );
         assert_eq!(state.view, AttachView::Agents);
-        assert_eq!(state.matches[state.attach_selected].0, 5);
+        assert_eq!(state.matches[state.attach_selected].0, 4);
 
         // Ctrl-G back to All, then Esc from All cancels the picker.
         assert_eq!(
@@ -2858,8 +3236,8 @@ mod tests {
         assert_eq!(state.attach_input.text(), "");
         assert_eq!(state.matches[state.attach_selected].0, 6);
 
-        // Background refresh updates block:blk from blocked -> working; it stays in Agents view
-        // and stays highlighted even though its sorted rank moved behind error (index 5).
+        // Background refresh updates block:blk from blocked -> working; local/work (error 5)
+        // floats above office/api (working 4, 6), and block:blk stays highlighted.
         let mut refreshed_targets = targets;
         refreshed_targets[6] = refreshed_targets[6]
             .clone()
@@ -2867,7 +3245,7 @@ mod tests {
         state.apply_discovery(refreshed_targets, sessions, servers, None);
         assert_eq!(state.view, AttachView::Agents);
         let ordered: Vec<usize> = state.matches.iter().map(|&(idx, _)| idx).collect();
-        assert_eq!(ordered, vec![5, 4, 6, 7, 3, 2, 1]);
+        assert_eq!(ordered, vec![5, 7, 2, 1, 4, 6, 3]);
         assert_eq!(state.matches[state.attach_selected].0, 6);
     }
 
@@ -3118,5 +3496,296 @@ mod tests {
         let screen = String::from_utf8(buf).unwrap();
         assert!(screen.contains("No reachable servers"));
         assert!(screen.contains("remote: discovery timed out"));
+    }
+
+    fn strip_ansi(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn tree_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<String>) {
+        let servers = vec!["local".to_owned(), "office".to_owned()];
+        let sessions = vec![
+            SessionChoice {
+                server_index: 0,
+                server_name: "local".to_owned(),
+                session_id: "session:1".to_owned(),
+                label: "work".to_owned(),
+            },
+            SessionChoice {
+                server_index: 0,
+                server_name: "local".to_owned(),
+                session_id: "session:2".to_owned(),
+                label: "infra".to_owned(),
+            },
+            SessionChoice {
+                server_index: 1,
+                server_name: "office".to_owned(),
+                session_id: "session:3".to_owned(),
+                label: "api".to_owned(),
+            },
+        ];
+        let targets = vec![
+            test_target(0, 0, "[local] work / 1 zsh", "session:1", "block:1")
+                .with_title("~/dev/zrex")
+                .with_status(ProgramState::Working, "working claude"),
+            test_target(0, 0, "[local] work / 2 nvim", "session:1", "block:2")
+                .with_status(ProgramState::Blocked, "blocked claude (permission)"),
+            test_target(0, 1, "[local] infra / 1 ssh", "session:2", "block:3"),
+            test_target(1, 2, "[office] api / 1 cargo", "session:3", "block:4")
+                .with_status(ProgramState::Done, "done codex"),
+        ];
+        (targets, sessions, servers)
+    }
+
+    #[test]
+    fn default_attach_view_renders_grouped_tree_with_aligned_status_and_switches_to_flat_on_filter_or_agents()
+     {
+        let (targets, sessions, servers) = tree_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 15, false).unwrap();
+        let raw = String::from_utf8(buf).unwrap();
+        let plain = strip_ansi(&raw);
+
+        // Tree structure: host headers, session branches, and target leaves.
+        assert!(plain.contains("  [local]"));
+        assert!(plain.contains("  ├─ work"));
+        assert!(plain.contains("> │  ├─ 1 zsh — ~/dev/zrex"));
+        assert!(plain.contains("  │  └─ 2 nvim"));
+        assert!(plain.contains("  └─ infra"));
+        assert!(plain.contains("     └─ 1 ssh"));
+        assert!(plain.contains("  [office]"));
+        assert!(plain.contains("  └─ api"));
+        assert!(plain.contains("     └─ 1 cargo"));
+        // Does not repeat "[host] session /" on leaf rows.
+        assert!(!plain.contains("[local] work /"));
+
+        // Verify statuses are right-aligned flush to the right edge (width = columns - 1 = 99).
+        let mut rows_by_y: Vec<String> = vec![String::new(); 15];
+        let mut current_row = 0usize;
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                let mut seq = String::new();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        if c == 'H'
+                            && let Some((row_str, _)) = seq.split_once(';')
+                            && let Ok(row_1based) = row_str.parse::<usize>()
+                        {
+                            current_row = row_1based.saturating_sub(1);
+                        }
+                        break;
+                    }
+                    seq.push(c);
+                }
+            } else if current_row < rows_by_y.len() {
+                rows_by_y[current_row].push(ch);
+            }
+        }
+        for status in [
+            "working claude",
+            "blocked claude (permission)",
+            "done codex",
+        ] {
+            let line = rows_by_y
+                .iter()
+                .find(|line| line.contains(status))
+                .unwrap_or_else(|| panic!("missing status {status} in output: {plain}"));
+            assert!(
+                line.ends_with(status),
+                "expected status at end of row: {line:?}"
+            );
+            assert_eq!(
+                line.width(),
+                99,
+                "expected right-aligned row width 99: {line:?}"
+            );
+        }
+
+        // Typing a fuzzy query switches to flat rows with full "[host] session /" context.
+        type_text(&mut state, "cargo");
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 15, false).unwrap();
+        let filtered = strip_ansi(&String::from_utf8(buf).unwrap());
+        assert!(filtered.contains("[office] api / 1 cargo"));
+        assert!(!filtered.contains("└─ api"));
+
+        // Clearing the query returns to tree view.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            None
+        );
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 15, false).unwrap();
+        let unfiltered = strip_ansi(&String::from_utf8(buf).unwrap());
+        assert!(unfiltered.contains("  ├─ work"));
+
+        // Agents view (Ctrl-G) uses the same tree layout with right-aligned status,
+        // excluding non-agent targets and ordering highest-priority first.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            None
+        );
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 15, false).unwrap();
+        let agents = strip_ansi(&String::from_utf8(buf).unwrap());
+        assert!(agents.contains("  [local]"));
+        assert!(agents.contains("  └─ work"));
+        assert!(agents.contains("     ├─ 2 nvim"));
+        assert!(agents.contains(">    └─ 1 zsh — ~/dev/zrex"));
+        assert!(!agents.contains("infra"));
+        assert!(!agents.contains("1 ssh"));
+        assert!(agents.contains("  [office]"));
+        assert!(agents.contains("  └─ api"));
+        assert!(agents.contains("     └─ 1 cargo"));
+    }
+
+    #[test]
+    fn tree_view_scrolls_headers_into_view_and_handles_narrow_terminals() {
+        let (targets, sessions, servers) = tree_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+
+        // 6 rows total -> 1 prompt row + 5 list rows. Total tree lines = 9.
+        let mut buf = Vec::new();
+        state.render(&mut buf, 80, 6, false).unwrap();
+        let screen = strip_ansi(&String::from_utf8(buf).unwrap());
+        assert!(screen.contains("[local]"));
+        assert!(screen.contains("1 zsh"));
+        assert!(!screen.contains("[office]"));
+
+        // Move down to the last target ([office] api / 1 cargo).
+        for _ in 0..3 {
+            assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
+        }
+        let mut buf = Vec::new();
+        state.render(&mut buf, 80, 6, false).unwrap();
+        let screen = strip_ansi(&String::from_utf8(buf).unwrap());
+        assert!(screen.contains("[office]"));
+        assert!(screen.contains("└─ api"));
+        assert!(screen.contains(">    └─ 1 cargo"));
+
+        // Move back up to target 0: [local] and work headers scroll back into view.
+        for _ in 0..3 {
+            assert_eq!(state.handle_key(KeyCode::Up, KeyModifiers::NONE), None);
+        }
+        let mut buf = Vec::new();
+        state.render(&mut buf, 80, 6, false).unwrap();
+        let screen = strip_ansi(&String::from_utf8(buf).unwrap());
+        assert!(screen.contains("[local]"));
+        assert!(screen.contains("├─ work"));
+        assert!(screen.contains("> │  ├─ 1 zsh"));
+
+        // Narrow and tiny terminals render cleanly without panicking.
+        for (cols, rows) in [(40, 4), (16, 3), (10, 3), (3, 2), (1, 1)] {
+            let mut buf = Vec::new();
+            state.render(&mut buf, cols, rows, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn new_window_rename_and_kill_modes_render_grouped_tree_with_right_aligned_details() {
+        // 1. NewWindow (Ctrl-T) groups sessions by [host] in a tree.
+        let (targets, sessions, servers) = tree_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+        assert_eq!(
+            state.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            None
+        );
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 12, false).unwrap();
+        let plain = strip_ansi(&String::from_utf8(buf).unwrap());
+        assert!(plain.contains("  [local]"));
+        assert!(plain.contains("> ├─ work"));
+        assert!(plain.contains("  └─ infra"));
+        assert!(plain.contains("  [office]"));
+        assert!(plain.contains("  └─ api"));
+        assert!(!plain.contains("> [local] work"));
+
+        // 2. Kill (Ctrl-K) nests Session -> Window -> Block under [host] with right-aligned details.
+        let (targets, sessions, servers) = split_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
+        assert_eq!(
+            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            None
+        );
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 12, false).unwrap();
+        let raw = String::from_utf8(buf).unwrap();
+        let plain = strip_ansi(&raw);
+        assert!(plain.contains("  [local]"));
+        assert!(plain.contains("  ├─ Session  work"));
+        assert!(plain.contains("  │  └─ Window   2 dev"));
+        assert!(plain.contains("> │     └─ Block    2.1 editor"));
+        assert!(plain.contains("  └─ Session  idle"));
+
+        // Details on Kill rows are right-aligned flush to width (columns - 1 = 99).
+        let mut rows_by_y: Vec<String> = vec![String::new(); 12];
+        let mut current_row = 0usize;
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                let mut seq = String::new();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        if c == 'H'
+                            && let Some((row_str, _)) = seq.split_once(';')
+                            && let Ok(row_1based) = row_str.parse::<usize>()
+                        {
+                            current_row = row_1based.saturating_sub(1);
+                        }
+                        break;
+                    }
+                    seq.push(c);
+                }
+            } else if current_row < rows_by_y.len() {
+                rows_by_y[current_row].push(ch);
+            }
+        }
+        for detail in ["(2 windows, 3 blocks)", "(2 blocks)", "(no windows)"] {
+            let line = rows_by_y
+                .iter()
+                .find(|line| line.contains(detail))
+                .unwrap_or_else(|| panic!("missing detail {detail} in output: {plain}"));
+            assert!(line.ends_with(detail), "expected detail at end: {line:?}");
+            assert_eq!(
+                line.width(),
+                99,
+                "expected right-aligned width 99: {line:?}"
+            );
+        }
+
+        // 3. Rename (Ctrl-R) uses the same nested tree layout.
+        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(
+            state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            None
+        );
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 12, false).unwrap();
+        let rename = strip_ansi(&String::from_utf8(buf).unwrap());
+        assert!(rename.contains("  [local]"));
+        assert!(rename.contains("  ├─ Session  work"));
+        assert!(rename.contains("  │  └─ Window   2 dev"));
+        assert!(rename.contains("> │     └─ Block    2.1 editor"));
+        assert!(rename.contains("  └─ Session  idle"));
     }
 }
