@@ -19,7 +19,10 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls};
 pub mod control;
 pub mod data;
 pub mod proto;
+pub mod ssh;
 pub mod stream;
+
+pub use ssh::SshAddress;
 
 trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
@@ -56,6 +59,7 @@ impl<'a> BlockRef<'a> {
 pub enum ServerAddress {
     Network(String),
     Unix(PathBuf),
+    Ssh(SshAddress),
 }
 
 impl FromStr for ServerAddress {
@@ -75,6 +79,7 @@ impl FromStr for ServerAddress {
                 }
                 return Ok(Self::Unix(OsString::from_vec(decode_percent(rest)?).into()));
             }
+            "ssh" => return Ok(Self::Ssh(SshAddress::parse_rest(rest)?)),
             other => bail!("unknown server scheme {other}"),
         };
         let rest = rest.trim_end_matches('/');
@@ -157,26 +162,39 @@ impl ServerAddress {
     }
 
     fn endpoint(&self, route: &str) -> Endpoint<'_> {
-        let (base, unix_path) = match self {
-            Self::Network(base) => (base.as_str(), None),
-            // The host is only used in the WebSocket handshake over Unix.
-            Self::Unix(path) => ("ws://localhost", Some(path.as_path())),
+        let (base, target) = match self {
+            Self::Network(base) => (base.as_str(), EndpointTarget::Network),
+            // The host is only used in the WebSocket handshake over Unix/SSH.
+            Self::Unix(path) => ("ws://localhost", EndpointTarget::Unix(path.as_path())),
+            Self::Ssh(ssh) => ("ws://localhost", EndpointTarget::Ssh(ssh)),
         };
         Endpoint {
             url: format!("{base}{route}"),
-            unix_path,
+            target,
         }
     }
 }
 
+enum EndpointTarget<'a> {
+    Network,
+    Unix(&'a Path),
+    Ssh(&'a SshAddress),
+}
+
 struct Endpoint<'a> {
     url: String,
-    unix_path: Option<&'a Path>,
+    target: EndpointTarget<'a>,
+}
+
+struct OpenFailure {
+    error: anyhow::Error,
+    retryable: bool,
 }
 
 impl Endpoint<'_> {
     /// Retry initial socket opens because mobile links often drop the first
-    /// SYN or TLS packet.
+    /// SYN or TLS packet, and SSH gateways can briefly refuse forwards right
+    /// after login.
     async fn open(&self, protocol: &'static str) -> Result<Socket> {
         let mut last = None;
         for try_number in 1..=OPEN_TRIES {
@@ -185,7 +203,10 @@ impl Endpoint<'_> {
             }
             match self.try_open(protocol, CONNECT_TIME).await {
                 Ok(socket) => return Ok(socket),
-                Err(error) => last = Some(error),
+                Err(failure) if !failure.retryable => {
+                    return Err(self.unreachable_error(Some(failure.error)));
+                }
+                Err(failure) => last = Some(failure.error),
             }
         }
         Err(self.unreachable_error(last))
@@ -198,13 +219,15 @@ impl Endpoint<'_> {
     ) -> Result<Socket> {
         self.try_open(protocol, timeout)
             .await
-            .map_err(|error| self.unreachable_error(Some(error)))
+            .map_err(|failure| self.unreachable_error(Some(failure.error)))
     }
 
     fn unreachable_error(&self, cause: Option<anyhow::Error>) -> anyhow::Error {
-        let target = self
-            .unix_path
-            .map_or_else(|| self.url.clone(), |path| path.display().to_string());
+        let target = match self.target {
+            EndpointTarget::Network => self.url.clone(),
+            EndpointTarget::Unix(path) => path.display().to_string(),
+            EndpointTarget::Ssh(ssh) => ssh.to_string(),
+        };
         let message = format!("could not reach {target}");
         match cause {
             Some(error) => error.context(message),
@@ -212,21 +235,87 @@ impl Endpoint<'_> {
         }
     }
 
-    async fn try_open(&self, protocol: &'static str, timeout: Duration) -> Result<Socket> {
-        let mut request = self.url.as_str().into_client_request()?;
+    async fn try_open(
+        &self,
+        protocol: &'static str,
+        timeout: Duration,
+    ) -> std::result::Result<Socket, OpenFailure> {
+        let mut request = self
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|error| OpenFailure {
+                error: error.into(),
+                retryable: false,
+            })?;
         request
             .headers_mut()
             .insert("Sec-WebSocket-Protocol", HeaderValue::from_static(protocol));
 
-        with_timeout(timeout, async {
-            let stream: Box<dyn Transport> = match self.unix_path {
-                Some(path) => Box::new(UnixStream::connect(path).await?),
-                None => Box::new(connect_tcp(request.uri()).await?),
-            };
-            let (socket, _) = client_async_tls(request, stream).await?;
-            Ok::<_, anyhow::Error>(socket)
-        })
+        match self.target {
+            EndpointTarget::Ssh(ssh) => open_over_ssh(ssh::pool(), ssh, request, timeout).await,
+            EndpointTarget::Unix(path) => with_timeout(timeout, async {
+                let stream: Box<dyn Transport> = Box::new(UnixStream::connect(path).await?);
+                let (socket, _) = client_async_tls(request, stream).await?;
+                Ok::<_, anyhow::Error>(socket)
+            })
+            .await
+            .map_err(|error| OpenFailure {
+                error,
+                retryable: true,
+            }),
+            EndpointTarget::Network => with_timeout(timeout, async {
+                let stream: Box<dyn Transport> = Box::new(connect_tcp(request.uri()).await?);
+                let (socket, _) = client_async_tls(request, stream).await?;
+                Ok::<_, anyhow::Error>(socket)
+            })
+            .await
+            .map_err(|error| OpenFailure {
+                error,
+                retryable: true,
+            }),
+        }
+    }
+}
+
+async fn open_over_ssh(
+    pool: &ssh::SshPool,
+    ssh: &SshAddress,
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    timeout: Duration,
+) -> std::result::Result<Socket, OpenFailure> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let lease = pool
+        .ensure_tunnel(ssh, timeout)
         .await
+        .map_err(|error| OpenFailure {
+            error,
+            retryable: false,
+        })?;
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let connect_result = with_timeout(remaining, async {
+        let stream: Box<dyn Transport> = Box::new(UnixStream::connect(&lease.local_socket).await?);
+        let (socket, _) = client_async_tls(request, stream).await?;
+        Ok::<_, anyhow::Error>(socket)
+    })
+    .await;
+
+    match connect_result {
+        Ok(socket) => Ok(socket),
+        Err(error) => {
+            if lease.reused {
+                pool.invalidate(ssh, lease.id).await;
+            }
+            let error = match lease.last_stderr() {
+                Some(detail) => error.context(detail),
+                None => error,
+            };
+            Err(OpenFailure {
+                error,
+                retryable: true,
+            })
+        }
     }
 }
 
@@ -405,6 +494,28 @@ mod tests {
         assert_eq!(address.endpoint("/api/data").url, "ws://localhost/api/data");
         assert!("unix://".parse::<ServerAddress>().is_err());
         assert!("unix:///tmp/bad%2.sock".parse::<ServerAddress>().is_err());
+    }
+
+    #[test]
+    fn parses_ssh_server_addresses() {
+        let address: ServerAddress = "SSH://alice@build.example.com:2222/run/rex/server.sock"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            address,
+            ServerAddress::Ssh(SshAddress {
+                user: Some("alice".to_owned()),
+                host: "build.example.com".to_owned(),
+                port: Some(2222),
+                socket: Some("/run/rex/server.sock".to_owned()),
+            })
+        );
+        assert_eq!(
+            address.endpoint("/api/control").url,
+            "ws://localhost/api/control"
+        );
+        assert_eq!(address.endpoint("/api/data").url, "ws://localhost/api/data");
+        assert!("ssh://".parse::<ServerAddress>().is_err());
     }
 
     #[tokio::test]

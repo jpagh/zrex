@@ -15,6 +15,7 @@
 | `src/app.rs` | Attach lifecycle: interruptible pre-attach connect, bootstrap, block ownership, sizing, VT stream priming, raw I/O pass-through, non-blocking liveness probes, events, and detach-interruptible reconnection |
 | `src/session.rs` | Session lookup/creation, `session.view` queries, terminal title/process derivation, and session/window/block mutation helpers |
 | `src/rex/mod.rs` | Server address parsing, `BlockRef` addressing, local socket discovery, WebSocket connection setup, and frame helpers |
+| `src/rex/ssh.rs` | `ssh://[USER@]HOST[:PORT][/SOCKET]` address parsing, remote Rex socket discovery, managed OpenSSH Unix-socket tunnel pool, and exit cleanup |
 | `src/rex/proto.rs` | Control connection JSON messages, responses, and event envelope unwrapping |
 | `src/rex/control.rs` | Multiplexed `/api/control` client with background reader/writer tasks and bounded RPC timeouts |
 | `src/rex/data.rs` | `/api/data` stream client, binary handshake (`HELLO`/`WELCOME`), and `RESUME` support |
@@ -29,7 +30,7 @@ curl https://server.example/llms.txt      # protocol guide
 curl https://server.example/api/help      # method reference and JSON schemas
 ```
 
-A client uses two WebSockets, over TCP/TLS or a Unix socket:
+A client uses two WebSockets, over TCP/TLS, a Unix socket, or an SSH-forwarded Unix socket (`ssh://`):
 
 1. **Control (`/api/control`, subprotocol `rex.control.v1`)**:
    Carries JSON messages (`hello`, `welcome`, `request`, `response`, and `event`). All RPC method calls and server/session events travel over this connection.
