@@ -16,7 +16,7 @@ A lightweight command-line client for a [Rex](https://www.superlogical.com/rex/d
 ## Requirements
 
 - Rust (`cargo`). A Nix flake (`nix develop`) is also available.
-- A Rex server reachable over HTTP, HTTPS, or a Unix socket.
+- A Rex server reachable over HTTP, HTTPS, a Unix socket, or SSH (`ssh://`).
 
 ## Build
 
@@ -54,7 +54,9 @@ zrex -S https://server.example kill work
 
 ### Server Address
 
-The server is read from `--server` (`-S`), then `REX_SERVER`. It may be a saved server name from `~/.config/zrex/config.toml` (or `$XDG_CONFIG_HOME/zrex/config.toml`), `local` for the local Rex server, an HTTP(S) URL, or a Unix socket address such as `unix:///Users/you/Library/Application%20Support/rex/server.sock`. Without either, `zrex` uses a local Rex server's Unix socket when one is running, and otherwise defaults to `http://127.0.0.1:7297`. An address without a port uses the scheme's default port: 80 for HTTP, 443 for HTTPS.
+The server is read from `--server` (`-S`), then `REX_SERVER`. It may be a saved server name from `~/.config/zrex/config.toml` (or `$XDG_CONFIG_HOME/zrex/config.toml`), `local` for the local Rex server, an HTTP(S) URL, a Unix socket address such as `unix:///Users/you/Library/Application%20Support/rex/server.sock`, or an SSH address such as `ssh://alice@build.example.com` or `ssh://alice@build.example.com:2222/run/rex/server.sock`. Without either, `zrex` uses a local Rex server's Unix socket when one is running, and otherwise defaults to `http://127.0.0.1:7297`. An address without a port uses the scheme's default port: 80 for HTTP, 443 for HTTPS (for `ssh://`, omitting the port lets your `ssh` config choose).
+
+When an `ssh://` address omits `/SOCKET`, `zrex` discovers the remote Rex server's Unix socket over SSH (checking `rex` in `PATH`, `~/.local/bin`, and `Rex.app`, auto-starting a personal server unless `REX_AUTOSTART=0` is set, and falling back to standard socket paths) and forwards it through a managed local Unix socket using your system `ssh` keys, agent, and `~/.ssh/config`.
 
 ```sh
 # Use a saved server alias from config.toml with any command
@@ -83,7 +85,7 @@ To search multiple servers, save their names and addresses in `~/.config/zrex/co
 ```toml
 [servers]
 office = "https://office.example.com"
-lab = "https://lab.example.com"
+lab = "ssh://alice@lab.example.com"
 ```
 
 Each choice shows its server name. `zrex pick` (or `zrex p`) opens immediately and queries saved servers alongside a running local server (or `REX_SERVER`, if set) in parallel, displaying each server's sessions as it connects and showing a notification in the status banner if a server times out or cannot be reached. If no local server is running, it is silently skipped when saved servers are configured, and `zrex pick` exits with an error when no local or saved server is available. Use `zrex -S SERVER pick` (or `zrex -S SERVER p`, with a saved server name, `local`, or a URL) to search just one server.

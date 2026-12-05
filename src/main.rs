@@ -60,11 +60,12 @@ Arguments:
 
 Options:
   -S, --server SERVER     Target server: saved alias from config.toml, `local`
-                          (reserved), HTTP(S)/WS(S) URL, bare host:port, or
+                          (reserved), HTTP(S)/WS(S) URL, bare host:port,
                           unix:// socket URL (for example
-                          unix:///path/to/server.sock). Overrides REX_SERVER.
-                          Default: local Unix socket if running, otherwise
-                          http://127.0.0.1:7297.
+                          unix:///path/to/server.sock), or ssh:// URL
+                          (ssh://[USER@]HOST[:PORT][/SOCKET]). Overrides
+                          REX_SERVER. Default: local Unix socket if running,
+                          otherwise http://127.0.0.1:7297.
   -w, --window SELECTOR   Window for attach: 1-based number, label, window.block
                           (such as 1.2), or `-` for a new window with a server
                           label. An unmatched label creates a new window with
@@ -461,6 +462,7 @@ fn parse_args(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ssh_guard = rex::ssh::ShutdownGuard;
 
     let mut args = env::args().skip(1);
     let first = args.next();

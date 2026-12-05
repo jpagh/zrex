@@ -596,6 +596,26 @@ mod tests {
             }
         );
 
+        // Explicit ssh:// URL parses directly without matching aliases.
+        assert_eq!(
+            resolve_server_with(
+                &config,
+                "ssh://alice@build.example/run/rex/server.sock",
+                fake_local
+            )
+            .await
+            .unwrap(),
+            ResolvedServer {
+                server: Server {
+                    name: "ssh://alice@build.example/run/rex/server.sock".to_owned(),
+                    address: "ssh://alice@build.example/run/rex/server.sock"
+                        .parse()
+                        .unwrap(),
+                },
+                named: false,
+            }
+        );
+
         // Bare host:port not in config falls back to ServerAddress parsing.
         assert_eq!(
             resolve_server_with(&config, "127.0.0.1:7297", fake_local)
