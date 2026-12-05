@@ -523,7 +523,7 @@ mod tests {
             ("Office", "http://10.0.0.5:7297"),
             ("broken", "ftp://bad.example"),
         ]);
-        let fake_local = || async { ServerAddress::Unix(PathBuf::from("/tmp/local.sock")) };
+        let fake_local = || async { ServerAddress::unix(PathBuf::from("/tmp/local.sock")) };
 
         // Exact alias match.
         assert_eq!(
@@ -561,7 +561,7 @@ mod tests {
             ResolvedServer {
                 server: Server {
                     name: "local".to_owned(),
-                    address: ServerAddress::Unix(PathBuf::from("/tmp/local.sock")),
+                    address: ServerAddress::unix(PathBuf::from("/tmp/local.sock")),
                 },
                 named: true,
             }

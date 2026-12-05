@@ -14,9 +14,10 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::proto::{self, Incoming};
+use super::transport::{DEFAULT_LOOPBACK_ADDR, unix::local_socket_candidates};
 use super::{
-    BlockRef, CONNECT_TIME, DEFAULT_LOOPBACK_ADDR, LOCAL_PROBE_TIME, ServerAddress, Socket,
-    format_timeout, frame_with_timeout, local_socket_candidates,
+    BlockRef, CONNECT_TIME, LOCAL_PROBE_TIME, ServerAddress, Socket, format_timeout,
+    frame_with_timeout,
 };
 
 pub const SUBPROTOCOL: &str = "rex.control.v1";
@@ -72,8 +73,7 @@ impl Control {
         timeout: Duration,
     ) -> Result<(Self, Events)> {
         let socket = server
-            .endpoint("/api/control")
-            .open_once(SUBPROTOCOL, timeout)
+            .open_once("/api/control", SUBPROTOCOL, timeout)
             .await?;
         Self::handshake(socket, reconnect_token, timeout).await
     }
@@ -93,7 +93,7 @@ impl Control {
             if !path.metadata().is_ok_and(|m| m.file_type().is_socket()) {
                 continue;
             }
-            let address = ServerAddress::Unix(path);
+            let address = ServerAddress::unix(path);
             if exclude.contains(&address) {
                 // This local socket is already configured explicitly; do not
                 // fall through to loopback TCP and risk listing the same local
@@ -104,7 +104,7 @@ impl Control {
                 return Some((address, ctrl, events));
             }
         }
-        let loopback = ServerAddress::Network(format!("ws://{loopback}"));
+        let loopback = ServerAddress::loopback(loopback);
         if !exclude.contains(&loopback)
             && let Ok((ctrl, events)) = Self::connect_once(&loopback, None, LOCAL_PROBE_TIME).await
         {
