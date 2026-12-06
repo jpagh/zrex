@@ -59,17 +59,17 @@ static NEXT_TUNNEL_ID: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_POOL: OnceLock<SshPool> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SshAddress {
-    pub user: Option<String>,
-    pub host: String,
-    pub port: Option<u16>,
-    pub socket: Option<String>,
+pub(super) struct SshAddress {
+    pub(super) user: Option<String>,
+    pub(super) host: String,
+    pub(super) port: Option<u16>,
+    pub(super) socket: Option<String>,
 }
 
 impl SshAddress {
     /// Parses the part of an `ssh://` URL after the scheme separator.
     /// Accepts `ssh://[USER@]HOST[:PORT][/SOCKET]`.
-    pub fn parse_rest(rest: &str) -> Result<Self> {
+    pub(super) fn parse_rest(rest: &str) -> Result<Self> {
         let (authority, raw_socket) = match rest.split_once('/') {
             Some((authority, path)) => (authority, Some(path)),
             None => (rest, None),
@@ -248,13 +248,13 @@ impl Drop for ShutdownGuard {
     }
 }
 
-pub fn shutdown() {
+fn shutdown() {
     if let Some(pool) = GLOBAL_POOL.get() {
         pool.shutdown();
     }
 }
 
-pub fn pool() -> &'static SshPool {
+fn pool() -> &'static SshPool {
     GLOBAL_POOL.get_or_init(|| SshPool::new(OsString::from("ssh")))
 }
 
@@ -271,13 +271,13 @@ impl TunnelLease {
     }
 }
 
-pub struct SshPool {
+struct SshPool {
     ssh_bin: OsString,
     slots: Mutex<HashMap<SshAddress, Arc<AsyncMutex<Option<Tunnel>>>>>,
 }
 
 impl SshPool {
-    pub fn new(ssh_bin: OsString) -> Self {
+    fn new(ssh_bin: OsString) -> Self {
         Self {
             ssh_bin,
             slots: Mutex::new(HashMap::new()),
@@ -364,7 +364,7 @@ impl SshPool {
         }
     }
 
-    pub fn shutdown(&self) {
+    fn shutdown(&self) {
         let slots: Vec<_> = {
             let mut map = self.slots.lock().unwrap();
             map.drain().map(|(_, slot)| slot).collect()

@@ -1,5 +1,9 @@
+use std::pin::Pin;
+use std::sync::Arc;
+
 use anyhow::{Context, Result, anyhow, bail};
-use futures_util::future::join_all;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use tokio::time::{Instant, timeout_at};
 
 use crate::config::Server;
@@ -18,6 +22,128 @@ pub enum LocalDiscovery {
 pub struct FanOutOutcome<T> {
     pub entries: Vec<(Server, Result<T>)>,
     pub local_error: Option<String>,
+}
+
+pub struct DiscoveryEvent<T> {
+    pub slot: usize,
+    pub outcome: ProbeOutcome<T>,
+}
+
+pub enum ProbeOutcome<T> {
+    Connected {
+        server: Server,
+        value: T,
+    },
+    Skipped,
+    /// `server` is `None` when local server detection itself failed before a
+    /// server address was resolved.
+    Failed {
+        server: Option<Server>,
+        error: anyhow::Error,
+    },
+}
+
+/// Streams per-server discovery outcomes as each local probe or saved-server
+/// connection finishes, deduplicating the local server against `servers` by
+/// normalized address.
+pub struct DiscoveryStream<'a, T> {
+    futures: FuturesUnordered<Pin<Box<dyn Future<Output = DiscoveryEvent<T>> + 'a>>>,
+}
+
+impl<'a, T: 'a> DiscoveryStream<'a, T> {
+    pub fn new<P, F, Fut>(
+        servers: Vec<Server>,
+        local_mode: LocalDiscovery,
+        local_probe: P,
+        deadline: Instant,
+        timeout_context: &'static str,
+        query: F,
+    ) -> Self
+    where
+        P: AsyncFnOnce(&[ServerAddress]) -> Result<Option<(ServerAddress, Control)>> + 'a,
+        F: Fn(Server, Control, Instant) -> Fut + 'a,
+        Fut: Future<Output = Result<T>> + 'a,
+    {
+        let query = Arc::new(query);
+        let saved_addresses: Vec<ServerAddress> = servers
+            .iter()
+            .map(|server| server.address.clone())
+            .collect();
+        let futures: FuturesUnordered<Pin<Box<dyn Future<Output = DiscoveryEvent<T>> + 'a>>> =
+            FuturesUnordered::new();
+
+        if local_mode != LocalDiscovery::None {
+            let query = Arc::clone(&query);
+            futures.push(Box::pin(async move {
+                let outcome = match timeout_at(deadline, local_probe(&saved_addresses)).await {
+                    Err(_) => ProbeOutcome::Failed {
+                        server: None,
+                        error: anyhow!("local server detection timed out"),
+                    },
+                    Ok(Err(error)) => ProbeOutcome::Failed {
+                        server: None,
+                        error,
+                    },
+                    Ok(Ok(None)) => match local_mode {
+                        LocalDiscovery::Optional => ProbeOutcome::Skipped,
+                        LocalDiscovery::Required => ProbeOutcome::Failed {
+                            server: None,
+                            error: anyhow!("local: server is not running"),
+                        },
+                        LocalDiscovery::None => unreachable!(),
+                    },
+                    Ok(Ok(Some((address, ctrl)))) => {
+                        if saved_addresses.contains(&address) {
+                            ProbeOutcome::Skipped
+                        } else {
+                            let server = Server {
+                                name: "local".to_owned(),
+                                address,
+                            };
+                            match query(server.clone(), ctrl, deadline).await {
+                                Ok(value) => ProbeOutcome::Connected { server, value },
+                                Err(error) => ProbeOutcome::Failed {
+                                    server: Some(server),
+                                    error,
+                                },
+                            }
+                        }
+                    }
+                };
+                DiscoveryEvent { slot: 0, outcome }
+            }));
+        }
+
+        for (idx, server) in servers.into_iter().enumerate() {
+            let slot = idx + 1;
+            let query = Arc::clone(&query);
+            futures.push(Box::pin(async move {
+                let outcome = match timeout_at(deadline, Control::connect(&server.address, None))
+                    .await
+                    .context(timeout_context)
+                {
+                    Ok(Ok((ctrl, _events))) => match query(server.clone(), ctrl, deadline).await {
+                        Ok(value) => ProbeOutcome::Connected { server, value },
+                        Err(error) => ProbeOutcome::Failed {
+                            server: Some(server),
+                            error,
+                        },
+                    },
+                    Ok(Err(error)) | Err(error) => ProbeOutcome::Failed {
+                        server: Some(server),
+                        error,
+                    },
+                };
+                DiscoveryEvent { slot, outcome }
+            }));
+        }
+
+        Self { futures }
+    }
+
+    pub async fn next(&mut self) -> Option<DiscoveryEvent<T>> {
+        self.futures.next().await
+    }
 }
 
 pub async fn probe_local(
@@ -52,61 +178,158 @@ where
     F: Fn(Server, Control, Instant) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let query = &query;
-    let saved_addresses: Vec<ServerAddress> = servers
-        .iter()
-        .map(|server| server.address.clone())
-        .collect();
-
-    let local_future = async {
-        if local_mode == LocalDiscovery::None {
-            return Ok(None);
-        }
-        let found = timeout_at(deadline, local_probe(&saved_addresses))
-            .await
-            .map_err(|_| anyhow!("local server detection timed out"))??;
-        let Some((address, ctrl)) = found else {
-            return match local_mode {
-                LocalDiscovery::Optional => Ok(None),
-                LocalDiscovery::Required => bail!("local: server is not running"),
-                LocalDiscovery::None => unreachable!(),
-            };
-        };
-        if saved_addresses.contains(&address) {
-            return Ok(None);
-        }
-        let server = Server {
-            name: "local".to_owned(),
-            address,
-        };
-        let result = query(server.clone(), ctrl, deadline).await;
-        Ok::<_, anyhow::Error>(Some((server, result)))
-    };
-
-    let saved_future = join_all(servers.iter().cloned().map(|server| async move {
-        let ctrl = match timeout_at(deadline, Control::connect(&server.address, None))
-            .await
-            .context(timeout_context)
-        {
-            Ok(Ok((ctrl, _events))) => ctrl,
-            Ok(Err(error)) | Err(error) => return Err(error),
-        };
-        query(server, ctrl, deadline).await
-    }));
-
-    let (local_outcome, saved_results) = tokio::join!(local_future, saved_future);
-
-    let mut entries = Vec::with_capacity(servers.len() + 1);
+    let expected_len = servers.len() + 1;
+    let mut stream = DiscoveryStream::new(
+        servers,
+        local_mode,
+        local_probe,
+        deadline,
+        timeout_context,
+        query,
+    );
+    let mut slotted: Vec<(usize, Server, Result<T>)> = Vec::with_capacity(expected_len);
     let mut local_error = None;
-    match local_outcome {
-        Ok(Some((server, result))) => entries.push((server, result)),
-        Ok(None) => {}
-        Err(error) => local_error = Some(clean_one_line(&format!("{error:#}"))),
+
+    while let Some(event) = stream.next().await {
+        match event.outcome {
+            ProbeOutcome::Connected { server, value } => {
+                slotted.push((event.slot, server, Ok(value)));
+            }
+            ProbeOutcome::Skipped => {}
+            ProbeOutcome::Failed {
+                server: Some(server),
+                error,
+            } => {
+                slotted.push((event.slot, server, Err(error)));
+            }
+            ProbeOutcome::Failed {
+                server: None,
+                error,
+            } => {
+                local_error = Some(clean_one_line(&format!("{error:#}")));
+            }
+        }
     }
-    entries.extend(servers.into_iter().zip(saved_results));
+
+    slotted.sort_by_key(|(slot, _, _)| *slot);
+    let entries = slotted
+        .into_iter()
+        .map(|(_, server, result)| (server, result))
+        .collect();
 
     FanOutOutcome {
         entries,
         local_error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures_util::SinkExt;
+    use serde_json::{Value, json};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+    use crate::rex::test_support::{accept_ws, bind_tcp, handshake_control};
+
+    async fn spawn_echo_server(tag: &'static str) -> ServerAddress {
+        let (listener, addr) = bind_tcp().await;
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut ws = accept_ws(stream).await;
+                    if handshake_control(&mut ws, None).await.is_none() {
+                        return;
+                    }
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        ws.send(Message::text(
+                            json!({
+                                "type": "response",
+                                "id": req["id"],
+                                "seq": 1,
+                                "payload": {"tag": tag}
+                            })
+                            .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn fan_out_orders_local_first_then_saved_and_deduplicates() {
+        let local_addr = spawn_echo_server("local-srv").await;
+        let saved_a = spawn_echo_server("alpha").await;
+        let saved_b = spawn_echo_server("beta").await;
+
+        let servers = vec![
+            Server {
+                name: "a".to_owned(),
+                address: saved_a.clone(),
+            },
+            Server {
+                name: "b".to_owned(),
+                address: saved_b.clone(),
+            },
+        ];
+
+        let probe_addr = local_addr.clone();
+        let outcome = fan_out(
+            servers.clone(),
+            LocalDiscovery::Optional,
+            async move |_excluded| {
+                let (ctrl, _events) = Control::connect(&probe_addr, None).await?;
+                Ok(Some((probe_addr, ctrl)))
+            },
+            Instant::now() + Duration::from_secs(5),
+            "discovery timed out",
+            |_server, mut ctrl, _deadline| async move {
+                let reply = ctrl.call("server.version", Value::Null).await?;
+                Ok(reply["tag"].as_str().unwrap().to_owned())
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.local_error, None);
+        let names_and_tags: Vec<(String, String)> = outcome
+            .entries
+            .into_iter()
+            .map(|(s, r)| (s.name, r.unwrap()))
+            .collect();
+        assert_eq!(
+            names_and_tags,
+            vec![
+                ("local".to_owned(), "local-srv".to_owned()),
+                ("a".to_owned(), "alpha".to_owned()),
+                ("b".to_owned(), "beta".to_owned()),
+            ]
+        );
+
+        // When the local server matches a saved address, it is skipped.
+        let dup_addr = saved_a.clone();
+        let deduped = fan_out(
+            servers,
+            LocalDiscovery::Optional,
+            async move |_excluded| {
+                let (ctrl, _events) = Control::connect(&dup_addr, None).await?;
+                Ok(Some((dup_addr, ctrl)))
+            },
+            Instant::now() + Duration::from_secs(5),
+            "discovery timed out",
+            |_server, mut ctrl, _deadline| async move {
+                let reply = ctrl.call("server.version", Value::Null).await?;
+                Ok(reply["tag"].as_str().unwrap().to_owned())
+            },
+        )
+        .await;
+        let names: Vec<String> = deduped.entries.into_iter().map(|(s, _)| s.name).collect();
+        assert_eq!(names, vec!["a".to_owned(), "b".to_owned()]);
     }
 }

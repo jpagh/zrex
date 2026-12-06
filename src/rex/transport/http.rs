@@ -11,10 +11,10 @@ use super::{OpenFailure, Transport, upgrade_websocket};
 use crate::rex::{Socket, with_timeout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpAddress(String);
+pub(super) struct HttpAddress(String);
 
 impl HttpAddress {
-    pub fn parse(scheme: &str, rest: &str) -> Result<Self> {
+    pub(super) fn parse(scheme: &str, rest: &str) -> Result<Self> {
         let rest = rest.trim_end_matches('/');
         if rest.is_empty() {
             bail!("no server address");
@@ -141,13 +141,16 @@ mod tests {
 
     #[test]
     fn normalizes_and_validates_network_urls() {
+        let http = |url: &str| {
+            super::super::ServerAddress(super::super::Kind::Http(HttpAddress(url.to_owned())))
+        };
         assert_eq!(
             "https://Example.COM:443/".parse::<ServerAddress>().unwrap(),
             "https://example.com".parse::<ServerAddress>().unwrap()
         );
         assert_eq!(
             "wss://EXAMPLE.COM:443".parse::<ServerAddress>().unwrap(),
-            ServerAddress::Http(HttpAddress("wss://example.com".to_owned()))
+            http("wss://example.com")
         );
         assert_eq!(
             "http://localhost:80".parse::<ServerAddress>().unwrap(),
@@ -155,7 +158,7 @@ mod tests {
         );
         assert_eq!(
             "ws://LOCALHOST:80/".parse::<ServerAddress>().unwrap(),
-            ServerAddress::Http(HttpAddress("ws://localhost".to_owned()))
+            http("ws://localhost")
         );
 
         // Non-default ports and paths (with trailing '/' trimmed) are preserved.
@@ -163,31 +166,31 @@ mod tests {
             "http://Example.COM:7297/rex/"
                 .parse::<ServerAddress>()
                 .unwrap(),
-            ServerAddress::Http(HttpAddress("ws://example.com:7297/rex".to_owned()))
+            http("ws://example.com:7297/rex")
         );
         assert_eq!(
             "http://example.com:443".parse::<ServerAddress>().unwrap(),
-            ServerAddress::Http(HttpAddress("ws://example.com:443".to_owned()))
+            http("ws://example.com:443")
         );
         assert_eq!(
             "https://example.com:80".parse::<ServerAddress>().unwrap(),
-            ServerAddress::Http(HttpAddress("wss://example.com:80".to_owned()))
+            http("wss://example.com:80")
         );
 
         // IPv6 brackets are preserved, hex host lowercased, and default port stripped.
         assert_eq!(
             "[::1]:7297".parse::<ServerAddress>().unwrap(),
-            ServerAddress::Http(HttpAddress("ws://[::1]:7297".to_owned()))
+            http("ws://[::1]:7297")
         );
         assert_eq!(
             "https://[2001:DB8::1]:443/api/"
                 .parse::<ServerAddress>()
                 .unwrap(),
-            ServerAddress::Http(HttpAddress("wss://[2001:db8::1]/api".to_owned()))
+            http("wss://[2001:db8::1]/api")
         );
         assert_eq!(
             "http://[::1]:80/".parse::<ServerAddress>().unwrap(),
-            ServerAddress::Http(HttpAddress("ws://[::1]".to_owned()))
+            http("ws://[::1]")
         );
 
         // Malformed URLs are rejected immediately at parse time.

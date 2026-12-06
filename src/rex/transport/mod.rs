@@ -1,6 +1,6 @@
-pub mod http;
-pub mod ssh;
-pub mod unix;
+mod http;
+mod ssh;
+mod unix;
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -18,9 +18,10 @@ use ssh::SshAddress;
 use unix::UnixAddress;
 
 const OPEN_TRIES: u32 = 3;
-pub(crate) const DEFAULT_LOOPBACK_ADDR: &str = "127.0.0.1:7297";
+pub(super) const DEFAULT_LOOPBACK_ADDR: &str = "127.0.0.1:7297";
 
 pub use ssh::ShutdownGuard;
+pub(super) use unix::local_socket_candidates;
 
 /// Common contract implemented by each Rex server transport (HTTP/WS, Unix
 /// socket, and SSH-forwarded Unix socket).
@@ -61,7 +62,10 @@ impl OpenFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServerAddress {
+pub struct ServerAddress(Kind);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
     Http(HttpAddress),
     Unix(UnixAddress),
     Ssh(SshAddress),
@@ -75,30 +79,31 @@ impl FromStr for ServerAddress {
             Some((scheme, rest)) => (scheme.to_lowercase(), rest),
             None => ("http".to_owned(), address),
         };
-        match scheme.as_str() {
-            "https" | "wss" => Ok(Self::Http(HttpAddress::parse("wss", rest)?)),
-            "http" | "ws" => Ok(Self::Http(HttpAddress::parse("ws", rest)?)),
-            "unix" => Ok(Self::Unix(UnixAddress::parse_rest(rest)?)),
-            "ssh" => Ok(Self::Ssh(SshAddress::parse_rest(rest)?)),
+        let kind = match scheme.as_str() {
+            "https" | "wss" => Kind::Http(HttpAddress::parse("wss", rest)?),
+            "http" | "ws" => Kind::Http(HttpAddress::parse("ws", rest)?),
+            "unix" => Kind::Unix(UnixAddress::parse_rest(rest)?),
+            "ssh" => Kind::Ssh(SshAddress::parse_rest(rest)?),
             other => bail!("unknown server scheme {other}"),
-        }
+        };
+        Ok(Self(kind))
     }
 }
 
 impl Transport for ServerAddress {
     fn ws_url(&self, route: &str) -> String {
-        match self {
-            Self::Http(addr) => addr.ws_url(route),
-            Self::Unix(addr) => addr.ws_url(route),
-            Self::Ssh(addr) => addr.ws_url(route),
+        match &self.0 {
+            Kind::Http(addr) => addr.ws_url(route),
+            Kind::Unix(addr) => addr.ws_url(route),
+            Kind::Ssh(addr) => addr.ws_url(route),
         }
     }
 
     fn display_target(&self, route: &str) -> String {
-        match self {
-            Self::Http(addr) => addr.display_target(route),
-            Self::Unix(addr) => addr.display_target(route),
-            Self::Ssh(addr) => addr.display_target(route),
+        match &self.0 {
+            Kind::Http(addr) => addr.display_target(route),
+            Kind::Unix(addr) => addr.display_target(route),
+            Kind::Ssh(addr) => addr.display_target(route),
         }
     }
 
@@ -107,27 +112,27 @@ impl Transport for ServerAddress {
         request: WsRequest,
         timeout: Duration,
     ) -> std::result::Result<Socket, OpenFailure> {
-        match self {
-            Self::Http(addr) => addr.open_socket(request, timeout).await,
-            Self::Unix(addr) => addr.open_socket(request, timeout).await,
-            Self::Ssh(addr) => addr.open_socket(request, timeout).await,
+        match &self.0 {
+            Kind::Http(addr) => addr.open_socket(request, timeout).await,
+            Kind::Unix(addr) => addr.open_socket(request, timeout).await,
+            Kind::Ssh(addr) => addr.open_socket(request, timeout).await,
         }
     }
 }
 
 impl ServerAddress {
     pub fn unix(path: PathBuf) -> Self {
-        Self::Unix(UnixAddress::new(path))
+        Self(Kind::Unix(UnixAddress::new(path)))
     }
 
     pub(crate) fn loopback(addr: &str) -> Self {
-        Self::Http(HttpAddress::loopback(addr))
+        Self(Kind::Http(HttpAddress::loopback(addr)))
     }
 
     pub async fn local_or_loopback() -> Self {
         unix::first_reachable_local(unix::local_socket_candidates())
             .await
-            .map(Self::Unix)
+            .map(|addr| Self(Kind::Unix(addr)))
             .unwrap_or_else(|| Self::loopback(DEFAULT_LOOPBACK_ADDR))
     }
 
@@ -231,12 +236,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             address,
-            ServerAddress::Ssh(SshAddress {
+            ServerAddress(Kind::Ssh(SshAddress {
                 user: Some("alice".to_owned()),
                 host: "build.example.com".to_owned(),
                 port: Some(2222),
                 socket: Some("/run/rex/server.sock".to_owned()),
-            })
+            }))
         );
         assert_eq!(address.ws_url("/api/control"), "ws://localhost/api/control");
         assert_eq!(address.ws_url("/api/data"), "ws://localhost/api/data");

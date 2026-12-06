@@ -10,6 +10,8 @@ pub mod control;
 pub mod data;
 pub mod proto;
 pub mod stream;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod transport;
 
 pub use transport::ServerAddress;
@@ -90,8 +92,6 @@ mod tests {
 
     use futures_util::SinkExt;
     use tokio::net::UnixListener;
-    use tokio_tungstenite::accept_hdr_async;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     use super::*;
 
@@ -99,35 +99,13 @@ mod tests {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        #[allow(
-            clippy::result_large_err,
-            reason = "tungstenite fixes the callback error type"
-        )]
-        let mut ws = accept_hdr_async(stream, |req: &Request, mut res: Response| {
-            if let Some(proto) = req.headers().get("Sec-WebSocket-Protocol") {
-                res.headers_mut()
-                    .insert("Sec-WebSocket-Protocol", proto.clone());
-            }
-            Ok(res)
-        })
-        .await
-        .unwrap();
-
-        let Some(Ok(Message::Text(hello_text))) = ws.next().await else {
+        let mut ws = test_support::accept_ws(stream).await;
+        if test_support::handshake_control(&mut ws, None)
+            .await
+            .is_none()
+        {
             return;
-        };
-        let hello: serde_json::Value = serde_json::from_str(&hello_text).unwrap();
-        assert_eq!(hello["type"], "hello");
-
-        ws.send(Message::text(
-            serde_json::json!({
-                "type": "welcome",
-                "api_revision": proto::API_REVISION,
-            })
-            .to_string(),
-        ))
-        .await
-        .unwrap();
+        }
 
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Text(text) = msg {
