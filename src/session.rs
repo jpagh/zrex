@@ -132,27 +132,32 @@ pub fn process_name(reply: &Value) -> Option<String> {
         .or_else(|| reply.get("child").and_then(label_for_process))
 }
 
+fn normalized_process_field(process: &Value, key: &str, strip_login_dash: bool) -> Option<String> {
+    let raw = process.get(key).and_then(Value::as_str)?;
+    let cleaned = clean_one_line(raw);
+    let candidate = if strip_login_dash {
+        cleaned.strip_prefix('-').unwrap_or(&cleaned)
+    } else {
+        &cleaned
+    };
+    let base = basename(candidate);
+    let base = if strip_login_dash {
+        base.strip_prefix('-').unwrap_or(base)
+    } else {
+        base
+    };
+    (!base.is_empty()).then(|| base.to_owned())
+}
+
 fn label_for_process(process: &Value) -> Option<String> {
     if process.is_null() {
         return None;
     }
     for (key, strip_login_dash) in [("script", false), ("argv0", true), ("name", false)] {
-        let Some(raw) = process.get(key).and_then(Value::as_str) else {
+        let Some(base) = normalized_process_field(process, key, strip_login_dash) else {
             continue;
         };
-        let cleaned = clean_one_line(raw);
-        let candidate = if strip_login_dash {
-            cleaned.strip_prefix('-').unwrap_or(&cleaned)
-        } else {
-            &cleaned
-        };
-        let base = basename(candidate);
-        let base = if strip_login_dash {
-            base.strip_prefix('-').unwrap_or(base)
-        } else {
-            base
-        };
-        let short = clean_truncated(base, 24);
+        let short = clean_truncated(&base, 24);
         if !short.is_empty() {
             return Some(short);
         }
@@ -227,22 +232,9 @@ fn process_entry_is_agent(process: &Value) -> bool {
         ("invoked_path", false),
         ("name", false),
     ] {
-        let Some(raw) = process.get(key).and_then(Value::as_str) else {
-            continue;
-        };
-        let cleaned = clean_one_line(raw);
-        let candidate = if strip_login_dash {
-            cleaned.strip_prefix('-').unwrap_or(&cleaned)
-        } else {
-            &cleaned
-        };
-        let base = basename(candidate);
-        let base = if strip_login_dash {
-            base.strip_prefix('-').unwrap_or(base)
-        } else {
-            base
-        };
-        if !base.is_empty() && is_known_agent_name(base) {
+        if let Some(base) = normalized_process_field(process, key, strip_login_dash)
+            && is_known_agent_name(&base)
+        {
             return true;
         }
     }
@@ -761,11 +753,9 @@ fn only<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rex::test_support::{accept_ws, bind_tcp, handshake_control};
     use futures_util::{SinkExt, StreamExt};
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::accept_hdr_async;
     use tokio_tungstenite::tungstenite::Message;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     fn session(id: &str, label: &str) -> Value {
         json!({"session_id": id, "label": label})
@@ -912,31 +902,12 @@ mod tests {
 
     #[tokio::test]
     async fn picks_creates_and_ensures_windows() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, server) = bind_tcp().await;
 
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the callback error type"
-            )]
-            let mut ws = accept_hdr_async(stream, |req: &Request, mut res: Response| {
-                if let Some(proto) = req.headers().get("Sec-WebSocket-Protocol") {
-                    res.headers_mut()
-                        .insert("Sec-WebSocket-Protocol", proto.clone());
-                }
-                Ok(res)
-            })
-            .await
-            .unwrap();
-
-            let _ = ws.next().await;
-            ws.send(Message::text(
-                json!({"type": "welcome", "api_revision": 8}).to_string(),
-            ))
-            .await
-            .unwrap();
+            let mut ws = accept_ws(stream).await;
+            handshake_control(&mut ws, None).await.unwrap();
 
             while let Some(Ok(Message::Text(text))) = ws.next().await {
                 let req: Value = serde_json::from_str(&text).unwrap();
@@ -994,6 +965,11 @@ mod tests {
                         assert_eq!(req["payload"]["block_id"], "block:1");
                         json!({"block_id": "block:1", "revision": 6})
                     }
+                    "com.superlogical.terminal.program_status" => {
+                        assert_eq!(req["payload"]["session_id"], "session:1111-aaaa");
+                        assert_eq!(req["payload"]["block_id"], "block:1");
+                        json!({"status": "running"})
+                    }
                     other => panic!("unexpected method {other}"),
                 };
                 ws.send(Message::text(
@@ -1004,7 +980,6 @@ mod tests {
             }
         });
 
-        let server = format!("http://{addr}").parse().unwrap();
         let (mut ctrl, _events) = Control::connect(&server, None).await.unwrap();
 
         assert_eq!(pick(&mut ctrl, None).await.unwrap(), "session:1111-aaaa");

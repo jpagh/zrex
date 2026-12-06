@@ -13,14 +13,14 @@ use super::{OpenFailure, Transport, decode_percent, upgrade_websocket};
 use crate::rex::{LOCAL_PROBE_TIME, Socket, with_timeout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnixAddress(PathBuf);
+pub(super) struct UnixAddress(PathBuf);
 
 impl UnixAddress {
-    pub fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: PathBuf) -> Self {
         Self(path)
     }
 
-    pub fn parse_rest(rest: &str) -> Result<Self> {
+    pub(super) fn parse_rest(rest: &str) -> Result<Self> {
         if rest.is_empty() {
             bail!("no server address");
         }
@@ -55,7 +55,7 @@ pub(super) async fn connect_unix_websocket(request: WsRequest, path: &Path) -> R
 }
 
 /// Finds the local server's socket even outside a terminal started by Rex.
-pub(crate) fn local_socket_candidates() -> Vec<PathBuf> {
+pub(in crate::rex) fn local_socket_candidates() -> Vec<PathBuf> {
     local_socket_candidates_from(env::var_os("HOME"), env::var_os("XDG_RUNTIME_DIR"))
 }
 
@@ -104,11 +104,9 @@ mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use tokio::net::UnixListener;
-    use tokio_tungstenite::accept_hdr_async;
     use tokio_tungstenite::tungstenite::Message;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-    use tokio_tungstenite::tungstenite::http::HeaderValue;
 
+    use crate::rex::test_support::accept_ws_with;
     use crate::rex::{ServerAddress, control, frame};
 
     #[test]
@@ -160,24 +158,14 @@ mod tests {
         let listener = UnixListener::bind(&socket_path).unwrap();
         let peer = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the callback error type"
-            )]
-            let mut socket = accept_hdr_async(stream, |req: &Request, mut res: Response| {
+            let mut socket = accept_ws_with(stream, |req| {
                 assert_eq!(req.uri().path(), "/api/control");
                 assert_eq!(
                     req.headers()["Sec-WebSocket-Protocol"],
                     control::SUBPROTOCOL
                 );
-                res.headers_mut().insert(
-                    "Sec-WebSocket-Protocol",
-                    HeaderValue::from_static(control::SUBPROTOCOL),
-                );
-                Ok(res)
             })
-            .await
-            .unwrap();
+            .await;
             assert_eq!(
                 socket.next().await.unwrap().unwrap(),
                 Message::text("hello")

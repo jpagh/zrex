@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::proto::{self, Incoming};
-use super::transport::{DEFAULT_LOOPBACK_ADDR, unix::local_socket_candidates};
+use super::transport::{DEFAULT_LOOPBACK_ADDR, local_socket_candidates};
 use super::{
     BlockRef, CONNECT_TIME, LOCAL_PROBE_TIME, ServerAddress, Socket, format_timeout,
     frame_with_timeout,
@@ -387,49 +387,18 @@ fn mark_dead_and_fail(alive: &AtomicBool, pending: &Pending, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rex::test_support::{accept_ws, bind_tcp, handshake_control};
     use serde_json::json;
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::accept_hdr_async;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     #[tokio::test]
     async fn connects_calls_methods_and_receives_events() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, server) = bind_tcp().await;
 
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the callback error type"
-            )]
-            let mut ws = accept_hdr_async(stream, |req: &Request, mut res: Response| {
-                if let Some(proto) = req.headers().get("Sec-WebSocket-Protocol") {
-                    res.headers_mut()
-                        .insert("Sec-WebSocket-Protocol", proto.clone());
-                }
-                Ok(res)
-            })
-            .await
-            .unwrap();
-
-            let Some(Ok(Message::Text(hello_text))) = ws.next().await else {
-                panic!("expected hello");
-            };
-            let hello: Value = serde_json::from_str(&hello_text).unwrap();
-            assert_eq!(hello["type"], "hello");
+            let mut ws = accept_ws(stream).await;
+            let hello = handshake_control(&mut ws, Some("next-tok")).await.unwrap();
             assert_eq!(hello["reconnect_token"], "prev-tok");
-
-            ws.send(Message::text(
-                json!({
-                    "type": "welcome",
-                    "api_revision": proto::API_REVISION,
-                    "client": {"reconnect_token": "next-tok"}
-                })
-                .to_string(),
-            ))
-            .await
-            .unwrap();
 
             ws.send(Message::text(
                 json!({
@@ -476,7 +445,6 @@ mod tests {
             .unwrap();
         });
 
-        let server = format!("http://{addr}").parse().unwrap();
         let (mut ctrl, mut events) = Control::connect(&server, Some("prev-tok")).await.unwrap();
         assert_eq!(ctrl.reconnect_token.as_deref(), Some("next-tok"));
 
@@ -489,51 +457,22 @@ mod tests {
 
     #[tokio::test]
     async fn connect_once_connects_and_rejects_unreachable_without_retrying() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, server) = bind_tcp().await;
 
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the callback error type"
-            )]
-            let mut ws = accept_hdr_async(stream, |req: &Request, mut res: Response| {
-                if let Some(proto) = req.headers().get("Sec-WebSocket-Protocol") {
-                    res.headers_mut()
-                        .insert("Sec-WebSocket-Protocol", proto.clone());
-                }
-                Ok(res)
-            })
-            .await
-            .unwrap();
-
-            let Some(Ok(Message::Text(_))) = ws.next().await else {
-                panic!("expected hello");
-            };
-            ws.send(Message::text(
-                json!({
-                    "type": "welcome",
-                    "api_revision": proto::API_REVISION,
-                })
-                .to_string(),
-            ))
-            .await
-            .unwrap();
+            let mut ws = accept_ws(stream).await;
+            handshake_control(&mut ws, None).await.unwrap();
             // Keep socket open until client drops.
             let _ = ws.next().await;
         });
 
-        let server: ServerAddress = format!("http://{addr}").parse().unwrap();
         let (ctrl, _events) = Control::connect_once(&server, None, Duration::from_secs(1))
             .await
             .unwrap();
         drop(ctrl);
 
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr: ServerAddress = format!("http://{}", dead.local_addr().unwrap())
-            .parse()
-            .unwrap();
+        let (dead, dead_addr) = bind_tcp().await;
         drop(dead);
         assert!(
             Control::connect_once(&dead_addr, None, Duration::from_millis(200))
@@ -544,37 +483,17 @@ mod tests {
 
     #[tokio::test]
     async fn call_with_timeout_fails_with_call_timeout_when_server_stays_silent() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, server) = bind_tcp().await;
 
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the callback error type"
-            )]
-            let mut ws = accept_hdr_async(stream, |req: &Request, mut res: Response| {
-                if let Some(proto) = req.headers().get("Sec-WebSocket-Protocol") {
-                    res.headers_mut()
-                        .insert("Sec-WebSocket-Protocol", proto.clone());
-                }
-                Ok(res)
-            })
-            .await
-            .unwrap();
-
-            let _ = ws.next().await;
-            ws.send(Message::text(
-                json!({"type": "welcome", "api_revision": proto::API_REVISION}).to_string(),
-            ))
-            .await
-            .unwrap();
+            let mut ws = accept_ws(stream).await;
+            handshake_control(&mut ws, None).await.unwrap();
             // Read request and intentionally never reply.
             let _ = ws.next().await;
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
 
-        let server: ServerAddress = format!("http://{addr}").parse().unwrap();
         let (mut ctrl, _events) = Control::connect(&server, None).await.unwrap();
         let err = ctrl
             .call_with_timeout("server.version", Value::Null, Duration::from_millis(40))
@@ -586,37 +505,17 @@ mod tests {
 
     #[tokio::test]
     async fn marks_control_lost_before_failing_pending_calls_on_close() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, server) = bind_tcp().await;
 
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the callback error type"
-            )]
-            let mut ws = accept_hdr_async(stream, |req: &Request, mut res: Response| {
-                if let Some(proto) = req.headers().get("Sec-WebSocket-Protocol") {
-                    res.headers_mut()
-                        .insert("Sec-WebSocket-Protocol", proto.clone());
-                }
-                Ok(res)
-            })
-            .await
-            .unwrap();
-
-            let _ = ws.next().await;
-            ws.send(Message::text(
-                json!({"type": "welcome", "api_revision": proto::API_REVISION}).to_string(),
-            ))
-            .await
-            .unwrap();
+            let mut ws = accept_ws(stream).await;
+            handshake_control(&mut ws, None).await.unwrap();
             // Read request and immediately drop the connection without replying.
             let _ = ws.next().await;
             let _ = ws.close(None).await;
         });
 
-        let server: ServerAddress = format!("http://{addr}").parse().unwrap();
         let (mut ctrl, _events) = Control::connect(&server, None).await.unwrap();
         let err = ctrl.call("server.version", Value::Null).await.unwrap_err();
         assert!(

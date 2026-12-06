@@ -181,32 +181,17 @@ fn decode_handshake(bytes: &[u8]) -> Result<(u64, [u8; 16])> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::accept_hdr_async;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use crate::rex::test_support::{accept_ws, bind_tcp};
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     #[tokio::test]
     async fn opens_and_resumes_data_stream() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, server) = bind_tcp().await;
 
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the callback error type"
-            )]
-            let mut ws = accept_hdr_async(stream, |req: &Request, mut res: Response| {
-                if let Some(proto) = req.headers().get("Sec-WebSocket-Protocol") {
-                    res.headers_mut()
-                        .insert("Sec-WebSocket-Protocol", proto.clone());
-                }
-                Ok(res)
-            })
-            .await
-            .unwrap();
+            let mut ws = accept_ws(stream).await;
             let Some(Ok(Message::Binary(hello))) = ws.next().await else {
                 panic!("expected binary hello");
             };
@@ -223,19 +208,7 @@ mod tests {
                 .unwrap();
 
             let (stream2, _) = listener.accept().await.unwrap();
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the callback error type"
-            )]
-            let mut ws2 = accept_hdr_async(stream2, |req: &Request, mut res: Response| {
-                if let Some(proto) = req.headers().get("Sec-WebSocket-Protocol") {
-                    res.headers_mut()
-                        .insert("Sec-WebSocket-Protocol", proto.clone());
-                }
-                Ok(res)
-            })
-            .await
-            .unwrap();
+            let mut ws2 = accept_ws(stream2).await;
             let Some(Ok(Message::Binary(resume))) = ws2.next().await else {
                 panic!("expected binary resume");
             };
@@ -257,7 +230,6 @@ mod tests {
             .unwrap();
         });
 
-        let server = format!("http://{addr}").parse().unwrap();
         let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1u8; 16]);
         let mut data = Data::open(&server, &ticket).await.unwrap();
         assert_eq!(data.nonce, 12345);
