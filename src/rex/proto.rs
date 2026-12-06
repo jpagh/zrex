@@ -24,6 +24,20 @@ pub struct ApiError {
     pub status: i64,
 }
 
+impl ApiError {
+    pub fn is_not_found(&self) -> bool {
+        self.status == 404
+            || matches!(
+                self.code.as_str(),
+                "not_found" | "session_not_found" | "window_not_found" | "block_not_found"
+            )
+    }
+
+    pub fn is_missing_target(&self) -> bool {
+        self.is_not_found() || self.code == "block_closed"
+    }
+}
+
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {} ({})", self.code, self.message, self.status)
@@ -138,5 +152,39 @@ mod tests {
         let (name, body) = unwrap_event(&server_event).unwrap();
         assert_eq!(name, "session_destroyed");
         assert_eq!(body["session_id"], "session:other");
+    }
+
+    #[test]
+    fn classifies_api_errors() {
+        let err = |code: &str, status: i64| ApiError {
+            code: code.to_owned(),
+            message: "msg".to_owned(),
+            status,
+        };
+
+        for (code, status) in [
+            ("unknown", 404),
+            ("not_found", 400),
+            ("session_not_found", 400),
+            ("window_not_found", 400),
+            ("block_not_found", 400),
+        ] {
+            let api = err(code, status);
+            assert!(api.is_not_found(), "expected not_found for {code} {status}");
+            assert!(
+                api.is_missing_target(),
+                "expected missing_target for {code} {status}"
+            );
+        }
+
+        let closed = err("block_closed", 410);
+        assert!(!closed.is_not_found());
+        assert!(closed.is_missing_target());
+
+        for (code, status) in [("forbidden", 403), ("internal", 500)] {
+            let api = err(code, status);
+            assert!(!api.is_not_found());
+            assert!(!api.is_missing_target());
+        }
     }
 }
