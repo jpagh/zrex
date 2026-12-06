@@ -16,8 +16,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{Instant, sleep, timeout_at};
+use tokio_tungstenite::tungstenite::handshake::client::Request as WsRequest;
 
-use super::{decode_percent, format_timeout};
+use super::unix::connect_unix_websocket;
+use super::{OpenFailure, Transport, decode_percent};
+use crate::rex::{Socket, format_timeout, with_timeout};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_STDERR_LINES: usize = 16;
@@ -127,6 +130,29 @@ impl fmt::Display for SshAddress {
     }
 }
 
+impl Transport for SshAddress {
+    fn ws_url(&self, route: &str) -> String {
+        // The host is only used in the WebSocket handshake over SSH-forwarded Unix sockets.
+        format!("ws://localhost{route}")
+    }
+
+    fn display_target(&self, _route: &str) -> String {
+        self.to_string()
+    }
+
+    async fn open_socket(
+        &self,
+        request: WsRequest,
+        timeout: Duration,
+    ) -> std::result::Result<Socket, OpenFailure> {
+        pool()
+            .open(self, timeout, async |path| {
+                connect_unix_websocket(request, &path).await
+            })
+            .await
+    }
+}
+
 fn decode_utf8_percent(raw: &str, label: &str) -> Result<String> {
     let bytes = decode_percent(raw)?;
     String::from_utf8(bytes).map_err(|_| anyhow!("invalid UTF-8 in SSH {label}"))
@@ -232,16 +258,15 @@ pub fn pool() -> &'static SshPool {
     GLOBAL_POOL.get_or_init(|| SshPool::new(OsString::from("ssh")))
 }
 
-#[derive(Clone)]
-pub struct TunnelLease {
-    pub id: u64,
-    pub local_socket: PathBuf,
+struct TunnelLease {
+    id: u64,
+    local_socket: PathBuf,
     stderr: StderrLog,
-    pub reused: bool,
+    reused: bool,
 }
 
 impl TunnelLease {
-    pub fn last_stderr(&self) -> Option<String> {
+    fn last_stderr(&self) -> Option<String> {
         self.stderr.last_line()
     }
 }
@@ -259,7 +284,41 @@ impl SshPool {
         }
     }
 
-    pub async fn ensure_tunnel(&self, addr: &SshAddress, timeout: Duration) -> Result<TunnelLease> {
+    /// Runs `connect` against the managed local Unix socket for `addr`,
+    /// handling tunnel creation, timeout budgeting, stale-tunnel invalidation,
+    /// and stderr error enrichment internally.
+    pub(super) async fn open<T, F>(
+        &self,
+        addr: &SshAddress,
+        timeout: Duration,
+        connect: F,
+    ) -> std::result::Result<T, OpenFailure>
+    where
+        F: AsyncFnOnce(PathBuf) -> Result<T>,
+    {
+        let deadline = Instant::now() + timeout;
+        let lease = self
+            .ensure_tunnel(addr, timeout)
+            .await
+            .map_err(OpenFailure::fatal)?;
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match with_timeout(remaining, connect(lease.local_socket.clone())).await {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if lease.reused {
+                    self.invalidate(addr, lease.id).await;
+                }
+                let error = match lease.last_stderr() {
+                    Some(detail) => error.context(detail),
+                    None => error,
+                };
+                Err(OpenFailure::retryable(error))
+            }
+        }
+    }
+
+    async fn ensure_tunnel(&self, addr: &SshAddress, timeout: Duration) -> Result<TunnelLease> {
         let slot = {
             let mut map = self.slots.lock().unwrap();
             Arc::clone(
@@ -292,7 +351,7 @@ impl SshPool {
         Ok(lease)
     }
 
-    pub async fn invalidate(&self, addr: &SshAddress, tunnel_id: u64) {
+    async fn invalidate(&self, addr: &SshAddress, tunnel_id: u64) {
         let slot = {
             let map = self.slots.lock().unwrap();
             map.get(addr).cloned()

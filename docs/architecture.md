@@ -14,8 +14,11 @@
 | `src/picker/prompt.rs` | Alternate-screen fuzzy prompt UI, compact/tree layout rendering (`Ctrl-V`), raw-mode guard (`RawModeGuard`) and queued quit-key check, incremental async discovery stepping (`Screen::step_until`), key/word navigation, and rendering for the picker |
 | `src/app.rs` | Attach lifecycle: interruptible pre-attach connect, bootstrap, block ownership, sizing, VT stream priming, raw I/O pass-through, non-blocking liveness probes, events, and detach-interruptible reconnection |
 | `src/session.rs` | Session lookup/creation, `session.view` queries, terminal title/process derivation, and session/window/block mutation helpers |
-| `src/rex/mod.rs` | Server address parsing, `BlockRef` addressing, local socket discovery, WebSocket connection setup, and frame helpers |
-| `src/rex/ssh.rs` | `ssh://[USER@]HOST[:PORT][/SOCKET]` address parsing, remote Rex socket discovery, managed OpenSSH Unix-socket tunnel pool, and exit cleanup |
+| `src/rex/mod.rs` | `BlockRef` addressing, shared timeouts, WebSocket stream type, and frame helpers |
+| `src/rex/transport/mod.rs` | `Transport` trait, `ServerAddress` parsing/dispatch, shared retry loop, and WebSocket upgrade helper |
+| `src/rex/transport/http.rs` | HTTP(S)/WS(S) URL normalization and TCP dialing |
+| `src/rex/transport/unix.rs` | `unix://` socket path decoding, local Rex socket discovery, and Unix socket dialing |
+| `src/rex/transport/ssh.rs` | `ssh://[USER@]HOST[:PORT][/SOCKET]` parsing, remote Rex socket discovery, managed OpenSSH tunnel pool, and exit cleanup |
 | `src/rex/proto.rs` | Control connection JSON messages, responses, and event envelope unwrapping |
 | `src/rex/control.rs` | Multiplexed `/api/control` client with background reader/writer tasks and bounded RPC timeouts |
 | `src/rex/data.rs` | `/api/data` stream client, binary handshake (`HELLO`/`WELCOME`), and `RESUME` support |

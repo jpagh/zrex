@@ -462,7 +462,7 @@ fn parse_args(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let _ssh_guard = rex::ssh::ShutdownGuard;
+    let _transport_guard = rex::transport::ShutdownGuard;
 
     let mut args = env::args().skip(1);
     let first = args.next();
