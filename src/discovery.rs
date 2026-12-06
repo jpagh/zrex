@@ -43,10 +43,24 @@ pub enum ProbeOutcome<T> {
     },
 }
 
+impl<T> ProbeOutcome<T> {
+    pub fn warning_message(&self) -> Option<String> {
+        let Self::Failed { server, error } = self else {
+            return None;
+        };
+        let detail = clean_one_line(&format!("{error:#}"));
+        Some(match server {
+            Some(server) => format!("{}: {detail}", clean_one_line(&server.name)),
+            None => detail,
+        })
+    }
+}
+
 /// Streams per-server discovery outcomes as each local probe or saved-server
 /// connection finishes, deduplicating the local server against `servers` by
 /// normalized address.
 pub struct DiscoveryStream<'a, T> {
+    pending: Vec<(usize, String)>,
     futures: FuturesUnordered<Pin<Box<dyn Future<Output = DiscoveryEvent<T>> + 'a>>>,
 }
 
@@ -69,11 +83,13 @@ impl<'a, T: 'a> DiscoveryStream<'a, T> {
             .iter()
             .map(|server| server.address.clone())
             .collect();
+        let mut pending = Vec::with_capacity(servers.len() + 1);
         let futures: FuturesUnordered<Pin<Box<dyn Future<Output = DiscoveryEvent<T>> + 'a>>> =
             FuturesUnordered::new();
 
         if local_mode != LocalDiscovery::None {
             let query = Arc::clone(&query);
+            pending.push((0, "local".to_owned()));
             futures.push(Box::pin(async move {
                 let outcome = match timeout_at(deadline, local_probe(&saved_addresses)).await {
                     Err(_) => ProbeOutcome::Failed {
@@ -116,7 +132,9 @@ impl<'a, T: 'a> DiscoveryStream<'a, T> {
 
         for (idx, server) in servers.into_iter().enumerate() {
             let slot = idx + 1;
+            let name = clean_one_line(&server.name);
             let query = Arc::clone(&query);
+            pending.push((slot, name));
             futures.push(Box::pin(async move {
                 let outcome = match timeout_at(deadline, Control::connect(&server.address, None))
                     .await
@@ -138,11 +156,21 @@ impl<'a, T: 'a> DiscoveryStream<'a, T> {
             }));
         }
 
-        Self { futures }
+        Self { pending, futures }
+    }
+
+    pub fn pending_names(&self) -> Vec<String> {
+        self.pending.iter().map(|(_, name)| name.clone()).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.futures.is_empty()
     }
 
     pub async fn next(&mut self) -> Option<DiscoveryEvent<T>> {
-        self.futures.next().await
+        let event = self.futures.next().await?;
+        self.pending.retain(|&(slot, _)| slot != event.slot);
+        Some(event)
     }
 }
 
@@ -331,5 +359,44 @@ mod tests {
         .await;
         let names: Vec<String> = deduped.entries.into_iter().map(|(s, _)| s.name).collect();
         assert_eq!(names, vec!["a".to_owned(), "b".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn stream_tracks_pending_names_and_formats_local_errors() {
+        let mut required_missing = DiscoveryStream::new(
+            Vec::new(),
+            LocalDiscovery::Required,
+            async |_| Ok(None),
+            Instant::now() + Duration::from_secs(1),
+            "discovery timed out",
+            |_server, _ctrl, _deadline| async { Ok::<(), anyhow::Error>(()) },
+        );
+        assert!(!required_missing.is_empty());
+        assert_eq!(required_missing.pending_names(), vec!["local".to_owned()]);
+        let event = required_missing.next().await.unwrap();
+        assert_eq!(event.slot, 0);
+        assert_eq!(
+            event.outcome.warning_message().as_deref(),
+            Some("local: server is not running")
+        );
+        assert!(required_missing.pending_names().is_empty());
+        assert!(required_missing.is_empty());
+
+        let mut timed_out = DiscoveryStream::new(
+            Vec::new(),
+            LocalDiscovery::Optional,
+            async |_| {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(None)
+            },
+            Instant::now() + Duration::from_millis(20),
+            "discovery timed out",
+            |_server, _ctrl, _deadline| async { Ok::<(), anyhow::Error>(()) },
+        );
+        let event = timed_out.next().await.unwrap();
+        assert_eq!(
+            event.outcome.warning_message().as_deref(),
+            Some("local server detection timed out")
+        );
     }
 }

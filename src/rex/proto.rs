@@ -33,6 +33,10 @@ impl ApiError {
             )
     }
 
+    pub fn is_conflict(&self) -> bool {
+        self.status == 409 || self.code == "conflict"
+    }
+
     pub fn is_missing_target(&self) -> bool {
         self.is_not_found() || self.code == "block_closed"
     }
@@ -175,15 +179,28 @@ mod tests {
                 api.is_missing_target(),
                 "expected missing_target for {code} {status}"
             );
+            assert!(
+                !api.is_conflict(),
+                "expected not conflict for {code} {status}"
+            );
         }
 
         let closed = err("block_closed", 410);
         assert!(!closed.is_not_found());
         assert!(closed.is_missing_target());
+        assert!(!closed.is_conflict());
+
+        for (code, status) in [("unknown", 409), ("conflict", 400), ("conflict", 409)] {
+            let api = err(code, status);
+            assert!(api.is_conflict(), "expected conflict for {code} {status}");
+            assert!(!api.is_not_found());
+            assert!(!api.is_missing_target());
+        }
 
         for (code, status) in [("forbidden", 403), ("internal", 500)] {
             let api = err(code, status);
             assert!(!api.is_not_found());
+            assert!(!api.is_conflict());
             assert!(!api.is_missing_target());
         }
     }
