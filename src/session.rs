@@ -60,6 +60,16 @@ pub fn start_terminal_title(ctrl: &mut Control, block: BlockRef<'_>) -> Result<P
     )
 }
 
+pub fn start_terminal_program_status(
+    ctrl: &mut Control,
+    block: BlockRef<'_>,
+) -> Result<PendingCall> {
+    ctrl.start_call(
+        "com.superlogical.terminal.program_status",
+        json!({"session_id": block.session_id, "block_id": block.block_id}),
+    )
+}
+
 pub fn start_terminal_process(ctrl: &mut Control, block: BlockRef<'_>) -> Result<PendingCall> {
     ctrl.start_call(
         "com.superlogical.terminal.process",
@@ -1062,6 +1072,13 @@ mod tests {
         close_block(&mut ctrl, BlockRef::new("session:1111-aaaa", "block:1"))
             .await
             .unwrap();
+        let status =
+            start_terminal_program_status(&mut ctrl, BlockRef::new("session:1111-aaaa", "block:1"))
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(status["status"], "running");
     }
 
     #[test]
