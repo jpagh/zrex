@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::{Instant, sleep, timeout_at};
 use tokio_tungstenite::tungstenite::handshake::client::Request as WsRequest;
 
@@ -23,6 +23,9 @@ use super::{OpenFailure, Transport, decode_percent};
 use crate::rex::{Socket, format_timeout, with_timeout};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const STDERR_DRAIN_TIME: Duration = Duration::from_secs(1);
+const TEXT_BUSY_RETRIES: u32 = 20;
+const TEXT_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_STDERR_LINES: usize = 16;
 const MAX_STDERR_LINE_BYTES: usize = 256;
 
@@ -441,11 +444,14 @@ impl Drop for TempDir {
 #[derive(Clone, Default)]
 struct StderrLog {
     lines: Arc<Mutex<VecDeque<String>>>,
+    // Signalled once the reader task stops, at EOF or a read error.
+    finished: Arc<Notify>,
 }
 
 impl StderrLog {
     fn attach(&self, stderr: tokio::process::ChildStderr) {
         let lines = Arc::clone(&self.lines);
+        let finished = Arc::clone(&self.finished);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut line = String::new();
@@ -475,12 +481,44 @@ impl StderrLog {
                     }
                 }
             }
+            finished.notify_one();
         });
+    }
+
+    /// Waits up to `within` for the reader task to stop, so the last line is
+    /// available. At most one call returns early: a call that times out leaves the
+    /// signal for the next one.
+    async fn wait_finished(&self, within: Duration) {
+        let _ = tokio::time::timeout(within, self.finished.notified()).await;
     }
 
     fn last_line(&self) -> Option<String> {
         self.lines.lock().unwrap().back().cloned()
     }
+}
+
+/// Spawns ssh, retrying briefly while the kernel reports the binary as busy.
+///
+/// Linux answers ETXTBSY when a child forked while the binary was open for writing:
+/// the duplicated descriptor keeps the file busy until that child execs. Tests hit
+/// this when a sibling fork still holds the freshly written fake ssh script.
+async fn spawn_ssh(cmd: &mut Command) -> std::io::Result<Child> {
+    for _ in 0..TEXT_BUSY_RETRIES {
+        match cmd.spawn() {
+            Err(error) if is_text_busy(&error) => sleep(TEXT_BUSY_RETRY_INTERVAL).await,
+            result => return result,
+        }
+    }
+    cmd.spawn()
+}
+
+/// Runs ssh to completion, retrying briefly while the kernel reports it as busy.
+async fn ssh_output(cmd: &mut Command) -> std::io::Result<Output> {
+    spawn_ssh(cmd).await?.wait_with_output().await
+}
+
+fn is_text_busy(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::ExecutableFileBusy
 }
 
 async fn start_tunnel(ssh_bin: &OsStr, addr: &SshAddress, timeout: Duration) -> Result<Tunnel> {
@@ -530,8 +568,8 @@ async fn start_direct_tunnel(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_ssh(&mut cmd)
+        .await
         .with_context(|| format!("could not run `{}`", ssh_bin.to_string_lossy()))?;
     let stderr = StderrLog::default();
     if let Some(pipe) = child.stderr.take() {
@@ -576,8 +614,8 @@ async fn start_discovered_tunnel(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = master_cmd
-        .spawn()
+    let mut child = spawn_ssh(&mut master_cmd)
+        .await
         .with_context(|| format!("could not run `{}`", ssh_bin.to_string_lossy()))?;
     let stderr = StderrLog::default();
     if let Some(pipe) = child.stderr.take() {
@@ -605,7 +643,7 @@ async fn start_discovered_tunnel(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let output = timeout_at(deadline, forward_cmd.output())
+    let output = timeout_at(deadline, ssh_output(&mut forward_cmd))
         .await
         .map_err(|_| {
             anyhow!(
@@ -656,7 +694,7 @@ async fn discover_remote_socket(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let output = timeout_at(deadline, probe_cmd.output())
+    let output = timeout_at(deadline, ssh_output(&mut probe_cmd))
         .await
         .map_err(|_| {
             anyhow!(
@@ -738,8 +776,9 @@ async fn wait_for_socket(
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
-            // Give the stderr reader task a brief tick to flush the last line.
-            sleep(Duration::from_millis(10)).await;
+            // The pipe closes when the child exits, so wait for the reader task to
+            // record the last line before reporting the failure.
+            stderr.wait_finished(STDERR_DRAIN_TIME).await;
             if let Some(detail) = stderr.last_line() {
                 bail!("ssh exited ({status}): {detail}");
             }
