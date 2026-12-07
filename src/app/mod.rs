@@ -491,7 +491,14 @@ async fn attach_block(
                 return Err(error);
             }
             probe_inflight = None;
-            write_reconnecting_title(guard.out(), detach_key)?;
+            // Flush any bytes already fed through `attached.filter` before
+            // inspecting `host_is_ground()` so `guard.out()` matches filter state
+            // and cannot split a completed sequence with the reconnecting title.
+            attached.flush(guard.out())?;
+            let wrote_reconnecting_title = attached.filter.host_is_ground();
+            if wrote_reconnecting_title {
+                write_reconnecting_title(guard.out(), detach_key)?;
+            }
             match recover(
                 &mut token,
                 &mut ctrl,
@@ -503,7 +510,10 @@ async fn attach_block(
             {
                 Recovered::Live => {
                     probe.reset();
-                    if attached.primed {
+                    if attached.primed
+                        && wrote_reconnecting_title
+                        && attached.filter.host_is_ground()
+                    {
                         let title = attached
                             .last_title
                             .as_deref()
@@ -730,7 +740,11 @@ impl<'a> Attached<'a> {
         let Some(len) = stream::snapshot_len(&self.pending)? else {
             return Ok(());
         };
+        // Advance the filter past bytes trailing the snapshot header (discarded
+        // because `prime` rehydrates the screen via `format_vt`), then reset
+        // tracked host state since none of those bytes reached stdout.
         let _ = self.filter.push(&self.pending[len..]);
+        self.filter.reset_host_state();
         self.pending.clear();
         self.prime(ctrl).await
     }
@@ -1192,7 +1206,10 @@ impl<'a> Attached<'a> {
     async fn reconnect_data(&mut self, ctrl: &mut Control) -> Result<()> {
         match Data::resume(self.server, self.data.token, self.data.received).await {
             Ok(data) => {
-                self.filter = Filter::new(data.nonce);
+                // RESUME continues the existing byte stream without re-priming,
+                // so update only the channel nonce and keep any buffered
+                // escape-sequence state intact.
+                self.filter.set_nonce(data.nonce);
                 self.data = data;
                 Ok(())
             }
@@ -2890,6 +2907,129 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(recovered, Recovered::Ended(Ending::Session));
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn feed_resets_discarded_pre_prime_host_state_and_resume_preserves_filter_state() {
+        let (listener, address) = bind_tcp().await;
+        let ticket_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 16]);
+
+        let server_task = tokio::spawn(async move {
+            let (ctrl_stream, _) = listener.accept().await.unwrap();
+            let mut ctrl_ws = accept_ws(ctrl_stream).await;
+            let _ = handshake_control(&mut ctrl_ws, Some("tok-resume")).await;
+
+            let ctrl_handle = tokio::spawn(async move {
+                while let Some(Ok(Message::Text(text))) = ctrl_ws.next().await {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_str().unwrap_or("");
+                    let method = req["method"].as_str().unwrap_or("");
+                    if method == "block.event" {
+                        continue;
+                    }
+                    let payload = match method {
+                        "session.bootstrap" => json!({
+                            "client_id": "client:1",
+                            "selected_session": {
+                                "session_id": "session:1",
+                                "label": "work",
+                                "view": {
+                                    "active_window_id": "window:1",
+                                    "windows": [{
+                                        "window_id": "window:1",
+                                        "label": "shell",
+                                        "focused_block_id": "block:1",
+                                        "layers": [{"blocks": [{"block_id": "block:1", "label": "shell"}]}]
+                                    }]
+                                }
+                            }
+                        }),
+                        "data.connect" => json!({"ticket": ticket_b64}),
+                        "com.superlogical.terminal.format" => json!({"content": "screen", "id": 0}),
+                        "com.superlogical.terminal.title" => json!({"title": "sh"}),
+                        _ => json!({}),
+                    };
+                    ctrl_ws
+                        .send(Message::text(
+                            json!({"type": "response", "id": id, "seq": 0, "payload": payload})
+                                .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            });
+
+            // First /api/data connection (HELLO -> nonce 42).
+            let (dstream1, _) = listener.accept().await.unwrap();
+            let mut dws1 = accept_ws(dstream1).await;
+            let _hello = dws1.next().await.unwrap().unwrap();
+            let mut welcome1 = vec![0x81u8];
+            welcome1.extend_from_slice(&[9u8; 16]);
+            welcome1.extend_from_slice(&[0u8; 7]);
+            welcome1.extend_from_slice(&42u64.to_le_bytes());
+            dws1.send(Message::Binary(welcome1.into())).await.unwrap();
+
+            // Second /api/data connection (RESUME -> nonce 99).
+            let (dstream2, _) = listener.accept().await.unwrap();
+            let mut dws2 = accept_ws(dstream2).await;
+            let resume_msg = dws2.next().await.unwrap().unwrap();
+            let Message::Binary(resume_bytes) = resume_msg else {
+                panic!("expected binary RESUME frame");
+            };
+            assert_eq!(resume_bytes[0], 0x02);
+            let mut welcome2 = vec![0x81u8];
+            welcome2.extend_from_slice(&[9u8; 16]);
+            welcome2.extend_from_slice(&[0u8; 7]);
+            welcome2.extend_from_slice(&99u64.to_le_bytes());
+            dws2.send(Message::Binary(welcome2.into())).await.unwrap();
+            dws2.send(Message::Binary(
+                b";3H\x1b_rex1;99;{\"type\":\"resize\"}\x1b\\ok"
+                    .to_vec()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            drop(dws1);
+            drop(dws2);
+            ctrl_handle.abort();
+        });
+
+        let (mut ctrl, _events) = Control::connect(&address, None).await.unwrap();
+        let mut attached = Attached::start(
+            &mut ctrl,
+            "session:1",
+            &address,
+            BlockSelection::Exact("block:1"),
+            (80, 24),
+            Theme::default(),
+        )
+        .await
+        .unwrap();
+
+        // Pre-prime bytes ending in an unfinished non-title OSC are discarded
+        // before `prime`; a subsequent post-prime DSR must not emit spurious ST/CAN.
+        let mut pre_prime = snapshot_header();
+        pre_prime.extend_from_slice(b"\x1b]52;c;discarded");
+        attached.feed(&pre_prime, &mut ctrl).await.unwrap();
+        let mut primed_out = Vec::new();
+        attached.flush(&mut primed_out).unwrap();
+        assert_eq!(primed_out, b"\x1b[2J\x1b[Hscreen\x1b]0;zrex: sh\x07");
+
+        // Feed a stripped DSR and a split CSI prefix (`\x1b[6`), then resume.
+        attached.feed(b"\x1b[6n\x1b[6", &mut ctrl).await.unwrap();
+        let mut before_resume = Vec::new();
+        attached.flush(&mut before_resume).unwrap();
+        assert!(before_resume.is_empty());
+
+        attached.reconnect_data(&mut ctrl).await.unwrap();
+        let resumed_chunk = attached.data.next_chunk().await.unwrap().unwrap();
+        attached.feed(&resumed_chunk, &mut ctrl).await.unwrap();
+        let mut after_resume = Vec::new();
+        attached.flush(&mut after_resume).unwrap();
+        assert_eq!(after_resume, b"\x1b[6;3Hok");
+
+        drop(ctrl);
         server_task.await.unwrap();
     }
 }

@@ -382,6 +382,12 @@ fn osc_reply_end(slice: &[u8]) -> Option<usize> {
     None
 }
 
+// Only `?`/`>`-prefixed CSI replies are stripped on stdin. Unprefixed CPR
+// replies (`CSI <row>;<col> R`) share syntax with modified `F3` keys
+// (`CSI 1;<mod> R`), so server-answered primary DSR queries (`CSI 5 n` /
+// `CSI 6 n`) are suppressed on output in `rex::stream::Filter` instead.
+// Private `CSI ? 5 n` / `CSI ? 6 n` queries are not universally answered by
+// `libghostty-vt`, so both those queries and `CSI ? r;c R` pass through.
 fn csi_reply_end(slice: &[u8]) -> Option<usize> {
     let rest = slice.strip_prefix(b"\x1b[")?;
     let (&prefix, params) = rest.split_first()?;
