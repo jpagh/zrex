@@ -146,7 +146,17 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let live = first_reachable_local([path.clone()]).await;
         drop(listener);
-        let stale = first_reachable_local([path.clone()]).await;
+        // Another test can fork while this listener is open, and the child keeps a
+        // copy of the descriptor until it execs. The stale file therefore stays
+        // reachable for a moment, so probe until the last copy is gone.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let stale = loop {
+            let probe = first_reachable_local([path.clone()]).await;
+            if probe.is_none() || tokio::time::Instant::now() >= deadline {
+                break probe;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         std::fs::remove_file(&path).unwrap();
         assert_eq!(live, Some(UnixAddress::new(path)));
         assert_eq!(stale, None);
