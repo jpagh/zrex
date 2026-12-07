@@ -1,3 +1,4 @@
+mod forwards;
 mod manage;
 mod model;
 mod render;
@@ -7,6 +8,7 @@ mod tree;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
@@ -17,14 +19,18 @@ use crate::config::{self, DISCOVERY_TIME, DetachKey, PickerLayout, Server, Serve
 use crate::discovery::{
     DiscoveryEvent, DiscoveryStream, LocalDiscovery, NO_SERVER_FOUND, ProbeOutcome, probe_local,
 };
-use crate::rex::{BlockRef, ServerAddress, control::Control};
+use crate::forward::browser;
+use crate::forward::spec::{Direction, Endpoint, ForwardSpec};
+use crate::forward::tunnel::{ForwardManager, ForwardRequest};
+use crate::rex::{BlockRef, ServerAddress, control::Control, proto::ApiError};
 use crate::session;
 use crate::text::{clean_one_line, clean_truncated};
 
+use forwards::{ForwardsAction, ForwardsView, fetch_forwards_view, parse_custom_spec};
 use manage::{ManageOp, run_manage_op};
 use model::{SessionChoice, Target, label_or_id, status_summary, targets};
 use render::{RawModeGuard, Screen, take_queued_quit_key};
-use state::{AttachSelection, Feedback, FocusTarget, PickerState, Selection, StepEvent};
+use state::{AttachSelection, Feedback, FocusTarget, Mode, PickerState, Selection, StepEvent};
 
 type PickerDiscoveryStream<'a> = DiscoveryStream<'a, ServerDiscovery>;
 type ServerDiscoveryEvent = DiscoveryEvent<ServerDiscovery>;
@@ -422,6 +428,7 @@ async fn execute_attach(
 }
 
 const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+const FORWARDS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn apply_discovery_event(
     outcome: &mut DiscoveryOutcome,
@@ -450,7 +457,18 @@ pub async fn run(
 ) -> Result<()> {
     app::ensure_terminal()?;
     let loaded = load_servers(server_config).await?;
+    let mut forwards = ForwardManager::new();
+    let result = run_picker_loop(&loaded, detach_key, layout, &mut forwards).await;
+    forwards.shutdown_all(FORWARDS_SHUTDOWN_TIMEOUT).await;
+    result
+}
 
+async fn run_picker_loop(
+    loaded: &LoadedServers,
+    detach_key: DetachKey,
+    layout: PickerLayout,
+    forwards: &mut ForwardManager,
+) -> Result<()> {
     let raw_mode = RawModeGuard::enter()?;
     let mut screen = Screen::enter(&raw_mode)?;
     let mut outcome = DiscoveryOutcome::empty();
@@ -458,7 +476,7 @@ pub async fn run(
     state.set_detach_key(detach_key);
     state.set_layout(layout);
 
-    let initial_stream = start_discovery(&loaded);
+    let initial_stream = start_discovery(loaded);
     state.set_loading(initial_stream.pending_names(), false);
     let mut stream: Option<PickerDiscoveryStream<'static>> =
         (!initial_stream.is_empty()).then_some(initial_stream);
@@ -468,6 +486,9 @@ pub async fn run(
     let mut next_refresh_at: Option<std::time::Instant> = None;
 
     loop {
+        forwards.prune_finished();
+        state.set_active_forwards_count(forwards.active_count());
+
         if state.is_attach_mode() && !pending_updates.is_empty() {
             let still_loading = stream.is_some();
             for (event, silent) in pending_updates.drain(..) {
@@ -496,7 +517,7 @@ pub async fn run(
         let refresh_at = state.is_attach_mode().then_some(next_refresh_at).flatten();
         let step = match &mut stream {
             Some(active) => screen.step_until(&mut state, active, has_pending).await?,
-            None => screen.step(&mut state, has_pending, refresh_at)?,
+            None => screen.step(&mut state, has_pending, refresh_at).await?,
         };
 
         match step {
@@ -504,7 +525,7 @@ pub async fn run(
             StepEvent::FlushPending => {}
             StepEvent::AutoRefresh => {
                 next_refresh_at = None;
-                let next_stream = start_discovery(&loaded);
+                let next_stream = start_discovery(loaded);
                 silent_refresh = true;
                 stream = (!next_stream.is_empty()).then_some(next_stream);
             }
@@ -567,7 +588,7 @@ pub async fn run(
                         }
                         screen = Screen::enter(&raw_mode)?;
                         outcome.warnings.clear();
-                        let next_stream = start_discovery(&loaded);
+                        let next_stream = start_discovery(loaded);
                         state.reset_after_attach(focus, feedback);
                         state.set_loading(next_stream.pending_names(), true);
                         stream = (!next_stream.is_empty()).then_some(next_stream);
@@ -599,8 +620,379 @@ pub async fn run(
                 )
                 .await?;
             }
+            StepEvent::Selected(Selection::OpenForwards {
+                server_index,
+                session_id,
+                session_label,
+                block_id,
+            }) => {
+                initial_pass = false;
+                next_refresh_at = None;
+                open_forwards_mode(
+                    &mut screen,
+                    &mut state,
+                    &outcome,
+                    forwards,
+                    server_index,
+                    session_id,
+                    session_label,
+                    block_id,
+                )
+                .await?;
+            }
+            StepEvent::Selected(Selection::Forwards(action)) => {
+                initial_pass = false;
+                next_refresh_at = None;
+                run_forwards_action(&mut screen, &mut state, &outcome, forwards, action).await?;
+            }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_forwards_mode(
+    screen: &mut Screen,
+    state: &mut PickerState,
+    outcome: &DiscoveryOutcome,
+    forwards: &mut ForwardManager,
+    server_index: usize,
+    session_id: String,
+    session_label: String,
+    block_id: Option<String>,
+) -> Result<()> {
+    let Some(server) = outcome.servers.get(server_index) else {
+        state.set_feedback(Feedback {
+            text: "Selected server is no longer available".to_owned(),
+            is_error: true,
+        });
+        return Ok(());
+    };
+    let server_name = clean_one_line(&server.name);
+    state.mode = Mode::Forwards(Box::new(ForwardsView::new(
+        server_index,
+        server_name.clone(),
+        session_id.clone(),
+        session_label,
+        block_id.clone(),
+    )));
+    screen.render_busy(state, "Loading forwards…")?;
+    let (entries, ports, error) = fetch_forwards_view(
+        &server.address,
+        &server_name,
+        &session_id,
+        block_id.as_deref(),
+        forwards,
+    )
+    .await;
+    if let Mode::Forwards(view) = &mut state.mode {
+        view.apply_loaded(entries, ports, error);
+    }
+    forwards.prune_finished();
+    state.set_active_forwards_count(forwards.active_count());
+    screen.drain_input()?;
+    Ok(())
+}
+
+async fn refresh_forwards_view(
+    state: &mut PickerState,
+    server: &Server,
+    server_name: &str,
+    session_id: &str,
+    block_id: Option<&str>,
+    forwards: &ForwardManager,
+) {
+    let (entries, ports, error) =
+        fetch_forwards_view(&server.address, server_name, session_id, block_id, forwards).await;
+    if let Mode::Forwards(view) = &mut state.mode {
+        view.apply_loaded(entries, ports, error);
+    }
+}
+
+fn open_browser_url(url: &str) -> Feedback {
+    let browser_env = std::env::var("BROWSER").ok();
+    match browser::open_url(url, browser_env.as_deref()) {
+        Ok(()) => Feedback {
+            text: format!("Opened {url}"),
+            is_error: false,
+        },
+        Err(err) => Feedback {
+            text: format_prefixed_error("Browser open failed", &err),
+            is_error: true,
+        },
+    }
+}
+
+async fn run_forwards_action(
+    screen: &mut Screen,
+    state: &mut PickerState,
+    outcome: &DiscoveryOutcome,
+    forwards: &mut ForwardManager,
+    action: ForwardsAction,
+) -> Result<()> {
+    let (server_index, server_name, session_id, block_id, existing_local_agent) = match &state.mode
+    {
+        Mode::Forwards(view) => {
+            let agent_block = view
+                .forwards
+                .iter()
+                .find(|entry| {
+                    entry.ssh_agent && entry.owned_locally && entry.session_id == view.session_id
+                })
+                .map(|entry| entry.block_id.clone());
+            (
+                view.server_index,
+                view.server_name.clone(),
+                view.session_id.clone(),
+                view.block_id.clone(),
+                agent_block,
+            )
+        }
+        _ => return Ok(()),
+    };
+    let Some(server) = outcome.servers.get(server_index) else {
+        state.set_feedback(Feedback {
+            text: "Selected server is no longer available".to_owned(),
+            is_error: true,
+        });
+        return Ok(());
+    };
+
+    match action {
+        ForwardsAction::ForwardPort { port, open_browser } => {
+            let target_host = match port.address.as_str() {
+                "" | "*" | "0.0.0.0" | "::" => "127.0.0.1".to_owned(),
+                other => other.to_owned(),
+            };
+            let spec = ForwardSpec {
+                direction: Direction::Local,
+                listen: Endpoint::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: port.port,
+                },
+                target: Endpoint::Tcp {
+                    host: target_host,
+                    port: port.port,
+                },
+            };
+            screen.render_busy(state, &format!("Forwarding port {}…", port.port))?;
+            match forwards
+                .start(
+                    server_name.clone(),
+                    server.address.clone(),
+                    session_id.clone(),
+                    ForwardRequest::LocalPreferPort(spec),
+                )
+                .await
+            {
+                Ok(started) => {
+                    let url = format!("http://{}", started.bound_listen);
+                    let feedback = if open_browser {
+                        open_browser_url(&url)
+                    } else {
+                        Feedback {
+                            text: format!("Forwarding {url} -> {}", started.connect_display),
+                            is_error: false,
+                        }
+                    };
+                    refresh_forwards_view(
+                        state,
+                        server,
+                        &server_name,
+                        &session_id,
+                        block_id.as_deref(),
+                        forwards,
+                    )
+                    .await;
+                    state.set_feedback(feedback);
+                }
+                Err(err) => {
+                    state.set_feedback(Feedback {
+                        text: format_prefixed_error("Forward failed", &err),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+        ForwardsAction::OpenForward { listen_addr } => {
+            let url = if listen_addr.starts_with("http://") || listen_addr.starts_with("https://") {
+                listen_addr
+            } else {
+                format!("http://{listen_addr}")
+            };
+            state.set_feedback(open_browser_url(&url));
+        }
+        ForwardsAction::StartCustom { raw_spec } => match parse_custom_spec(&raw_spec) {
+            Ok(spec) => {
+                screen.render_busy(state, "Starting forward…")?;
+                match forwards
+                    .start(
+                        server_name.clone(),
+                        server.address.clone(),
+                        session_id.clone(),
+                        ForwardRequest::Spec(spec),
+                    )
+                    .await
+                {
+                    Ok(started) => {
+                        refresh_forwards_view(
+                            state,
+                            server,
+                            &server_name,
+                            &session_id,
+                            block_id.as_deref(),
+                            forwards,
+                        )
+                        .await;
+                        state.set_feedback(Feedback {
+                            text: format!(
+                                "Forwarding {} -> {}",
+                                started.bound_listen, started.connect_display
+                            ),
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        state.set_feedback(Feedback {
+                            text: format_prefixed_error("Forward failed", &err),
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                state.set_feedback(Feedback {
+                    text: format_prefixed_error("Invalid forward spec", &err),
+                    is_error: true,
+                });
+            }
+        },
+        ForwardsAction::ToggleSshAgent => {
+            if let Some(agent_block_id) = existing_local_agent {
+                screen.render_busy(state, "Stopping ssh-agent forward…")?;
+                let _ = forwards.stop(&agent_block_id).await;
+                refresh_forwards_view(
+                    state,
+                    server,
+                    &server_name,
+                    &session_id,
+                    block_id.as_deref(),
+                    forwards,
+                )
+                .await;
+                state.set_feedback(Feedback {
+                    text: "Stopped ssh-agent forward".to_owned(),
+                    is_error: false,
+                });
+            } else {
+                let sock = std::env::var_os("SSH_AUTH_SOCK").filter(|v| !v.is_empty());
+                let Some(sock) = sock else {
+                    state.set_feedback(Feedback {
+                        text: "SSH_AUTH_SOCK is not set".to_owned(),
+                        is_error: true,
+                    });
+                    return Ok(());
+                };
+                screen.render_busy(state, "Starting ssh-agent forward…")?;
+                match forwards
+                    .start(
+                        server_name.clone(),
+                        server.address.clone(),
+                        session_id.clone(),
+                        ForwardRequest::SshAgent {
+                            socket_path: PathBuf::from(sock),
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        refresh_forwards_view(
+                            state,
+                            server,
+                            &server_name,
+                            &session_id,
+                            block_id.as_deref(),
+                            forwards,
+                        )
+                        .await;
+                        state.set_feedback(Feedback {
+                            text: "Forwarding ssh-agent".to_owned(),
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        state.set_feedback(Feedback {
+                            text: format_prefixed_error("ssh-agent forward failed", &err),
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+        }
+        ForwardsAction::CloseForward {
+            session_id: fwd_session_id,
+            block_id: fwd_block_id,
+        } => {
+            screen.render_busy(state, "Closing forward…")?;
+            let was_owned = forwards.is_owned(&fwd_block_id);
+            if was_owned {
+                let _ = forwards.stop(&fwd_block_id).await;
+            }
+            let close_res = async {
+                let (mut ctrl, _events) = Control::connect(&server.address, None).await?;
+                session::attach(&mut ctrl, &fwd_session_id).await?;
+                session::close_block(&mut ctrl, BlockRef::new(&fwd_session_id, &fwd_block_id)).await
+            }
+            .await;
+            let feedback = match close_res {
+                Ok(()) => Feedback {
+                    text: "Closed forward".to_owned(),
+                    is_error: false,
+                },
+                Err(err)
+                    if was_owned
+                        && err
+                            .downcast_ref::<ApiError>()
+                            .is_some_and(ApiError::is_missing_target) =>
+                {
+                    Feedback {
+                        text: "Closed forward".to_owned(),
+                        is_error: false,
+                    }
+                }
+                Err(err) => Feedback {
+                    text: format_prefixed_error("Close forward failed", &err),
+                    is_error: true,
+                },
+            };
+            refresh_forwards_view(
+                state,
+                server,
+                &server_name,
+                &session_id,
+                block_id.as_deref(),
+                forwards,
+            )
+            .await;
+            state.set_feedback(feedback);
+        }
+        ForwardsAction::Refresh => {
+            screen.render_busy(state, "Refreshing forwards…")?;
+            refresh_forwards_view(
+                state,
+                server,
+                &server_name,
+                &session_id,
+                block_id.as_deref(),
+                forwards,
+            )
+            .await;
+        }
+    }
+
+    forwards.prune_finished();
+    state.set_active_forwards_count(forwards.active_count());
+    screen.drain_input()?;
+    Ok(())
 }
 
 #[cfg(test)]

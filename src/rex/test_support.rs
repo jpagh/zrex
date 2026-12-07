@@ -58,13 +58,15 @@ where
     let hello: Value = serde_json::from_str(&hello_text).unwrap();
     assert_eq!(hello["type"], "hello");
 
-    let mut welcome = json!({
+    let mut client = json!({"id": "client:test"});
+    if let Some(token) = reconnect_token {
+        client["reconnect_token"] = json!(token);
+    }
+    let welcome = json!({
         "type": "welcome",
         "api_revision": proto::API_REVISION,
+        "client": client,
     });
-    if let Some(token) = reconnect_token {
-        welcome["client"] = json!({"reconnect_token": token});
-    }
     ws.send(Message::text(welcome.to_string())).await.unwrap();
     Some(hello)
 }

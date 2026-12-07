@@ -46,9 +46,47 @@ pub struct Control {
     reader: JoinHandle<()>,
     next_id: u64,
     pub reconnect_token: Option<String>,
+    client_id: Option<String>,
+    #[allow(dead_code)]
+    api_revision: u64,
 }
 
 pub type Events = mpsc::UnboundedReceiver<(String, Value)>;
+
+pub struct PendingCall {
+    id: Option<String>,
+    rx: Option<oneshot::Receiver<Result<Value>>>,
+    pending: Pending,
+}
+
+impl PendingCall {
+    pub async fn wait(mut self, method: &str, timeout: Duration) -> Result<Value> {
+        let rx = self.rx.take().expect("PendingCall waited once");
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(received) => {
+                self.id = None;
+                received.map_err(|_| anyhow!("the control connection ended during {method}"))?
+            }
+            Err(_) => {
+                if let Some(id) = self.id.take() {
+                    self.pending.lock().unwrap().remove(&id);
+                }
+                Err(anyhow::Error::new(CallTimeout(format!(
+                    "the server did not answer {method} within {}",
+                    format_timeout(timeout)
+                ))))
+            }
+        }
+    }
+}
+
+impl Drop for PendingCall {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.pending.lock().unwrap().remove(&id);
+        }
+    }
+}
 
 impl Drop for Control {
     fn drop(&mut self) {
@@ -139,16 +177,18 @@ impl Control {
             bail!("the server's first message was not a welcome");
         };
         let revision = welcome.api_revision.unwrap_or(0);
-        if revision < proto::API_REVISION {
+        if revision < proto::API_MIN_REVISION {
             bail!(
-                "the server speaks API revision {revision}, and zrex needs {}",
-                proto::API_REVISION
+                "the server speaks API revision {revision}, and zrex needs at least {}",
+                proto::API_MIN_REVISION
             );
         }
+        let client_id = welcome.client.as_ref().and_then(|client| client.id.clone());
         let reconnect_token = welcome
             .client
             .as_ref()
-            .map(|client| client.reconnect_token.clone());
+            .map(|client| client.reconnect_token.clone())
+            .filter(|token| !token.is_empty());
 
         let (mut sink, mut stream) = socket.split();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
@@ -255,6 +295,8 @@ impl Control {
                 reader,
                 next_id: 0,
                 reconnect_token,
+                client_id,
+                api_revision: revision,
             },
             events_rx,
         ))
@@ -292,6 +334,15 @@ impl Control {
     ) -> Result<oneshot::Receiver<Result<Value>>> {
         let (_, rx) = self.start_call_with_id(method, payload)?;
         Ok(rx)
+    }
+
+    pub fn start_call_guarded(&mut self, method: &str, payload: Value) -> Result<PendingCall> {
+        let (id, rx) = self.start_call_with_id(method, payload)?;
+        Ok(PendingCall {
+            id: Some(id),
+            rx: Some(rx),
+            pending: Arc::clone(&self.pending),
+        })
     }
 
     fn start_call_with_id(
@@ -364,6 +415,15 @@ impl Control {
 
     pub fn is_lost(&self) -> bool {
         !self.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn client_id(&self) -> Option<&str> {
+        self.client_id.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn api_revision(&self) -> u64 {
+        self.api_revision
     }
 }
 
@@ -522,5 +582,67 @@ mod tests {
             ctrl.is_lost(),
             "expected is_lost() to be true on error: {err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn connect_accepts_revision_8_and_exposes_client_id_and_revision() {
+        let (listener, server) = bind_tcp().await;
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_ws(stream).await;
+            let Some(Ok(Message::Text(hello_text))) = ws.next().await else {
+                panic!("expected hello");
+            };
+            let hello: Value = serde_json::from_str(&hello_text).unwrap();
+            assert_eq!(hello["api_revision"], proto::API_REVISION);
+            assert_eq!(hello["api_min_revision"], proto::API_MIN_REVISION);
+
+            ws.send(Message::text(
+                json!({
+                    "type": "welcome",
+                    "api_revision": 8,
+                    "client": {
+                        "id": "client:old",
+                        "reconnect_token": "tok-old"
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+        });
+
+        let (ctrl, _events) = Control::connect(&server, None).await.unwrap();
+        assert_eq!(ctrl.api_revision(), 8);
+        assert_eq!(ctrl.client_id(), Some("client:old"));
+        assert_eq!(ctrl.reconnect_token.as_deref(), Some("tok-old"));
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_revision_below_minimum() {
+        let (listener, server) = bind_tcp().await;
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_ws(stream).await;
+            let _ = ws.next().await;
+            ws.send(Message::text(
+                json!({
+                    "type": "welcome",
+                    "api_revision": 7
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let err = Control::connect_once(&server, None, Duration::from_secs(1))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("API revision 7"));
     }
 }

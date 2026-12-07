@@ -1,7 +1,10 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub const API_REVISION: u64 = 8;
+pub const API_MIN_REVISION: u64 = 8;
+pub const API_REVISION: u64 = 31;
+
+const MAX_CLIENT_LABEL_BYTES: usize = 64;
 
 #[derive(Debug, Deserialize)]
 pub struct Welcome {
@@ -13,6 +16,9 @@ pub struct Welcome {
 
 #[derive(Debug, Deserialize)]
 pub struct WelcomeClient {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
     pub reconnect_token: String,
 }
 
@@ -39,6 +45,10 @@ impl ApiError {
 
     pub fn is_missing_target(&self) -> bool {
         self.is_not_found() || self.code == "block_closed"
+    }
+
+    pub fn is_method_not_found(&self) -> bool {
+        self.code == "method_not_found"
     }
 }
 
@@ -70,11 +80,70 @@ pub enum Incoming {
     Unknown,
 }
 
+pub fn local_client_label() -> Option<String> {
+    #[cfg(unix)]
+    {
+        if let Some(name) = unix_gethostname().and_then(|raw| sanitize_client_label(&raw)) {
+            return Some(name);
+        }
+        if let Some(name) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .ok()
+            .and_then(|raw| sanitize_client_label(&raw))
+        {
+            return Some(name);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(name) = std::env::var("COMPUTERNAME")
+            .ok()
+            .and_then(|raw| sanitize_client_label(&raw))
+        {
+            return Some(name);
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .and_then(|raw| sanitize_client_label(&raw))
+}
+
+#[cfg(unix)]
+fn unix_gethostname() -> Option<String> {
+    unsafe extern "C" {
+        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
+    }
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+    let rc = unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..len]).ok().map(str::to_owned)
+}
+
+fn sanitize_client_label(raw: &str) -> Option<String> {
+    let cleaned = crate::text::clean_one_line(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut end = cleaned.len().min(MAX_CLIENT_LABEL_BYTES);
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = cleaned[..end].trim_end();
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated.to_owned())
+    }
+}
+
 pub fn hello(reconnect_token: Option<&str>) -> Value {
     let mut msg = json!({
         "type": "hello",
         "api_revision": API_REVISION,
-        "api_min_revision": API_REVISION,
+        "api_min_revision": API_MIN_REVISION,
         "client": {
             "kind": "cli",
             "platform": std::env::consts::OS,
@@ -82,6 +151,9 @@ pub fn hello(reconnect_token: Option<&str>) -> Value {
             "version": env!("CARGO_PKG_VERSION"),
         },
     });
+    if let Some(label) = local_client_label() {
+        msg["client"]["label"] = json!(label);
+    }
     if let Some(token) = reconnect_token {
         msg["reconnect_token"] = json!(token);
     }
@@ -202,6 +274,63 @@ mod tests {
             assert!(!api.is_not_found());
             assert!(!api.is_conflict());
             assert!(!api.is_missing_target());
+            assert!(!api.is_method_not_found());
         }
+    }
+
+    #[test]
+    fn hello_advertises_revision_range_and_client_label() {
+        let msg = hello(None);
+        assert_eq!(msg["api_revision"], 31);
+        assert_eq!(msg["api_min_revision"], 8);
+        if let Some(label) = msg["client"].get("label").and_then(Value::as_str) {
+            assert!(!label.is_empty());
+            assert!(label.len() <= MAX_CLIENT_LABEL_BYTES);
+        }
+    }
+
+    #[test]
+    fn parses_welcome_client_id_and_method_not_found_error() {
+        let incoming: Incoming = serde_json::from_value(json!({
+            "type": "welcome",
+            "api_revision": 31,
+            "client": { "id": "client:abc", "reconnect_token": "tok" }
+        }))
+        .unwrap();
+        match incoming {
+            Incoming::Welcome(w) => {
+                assert_eq!(w.api_revision, Some(31));
+                assert_eq!(
+                    w.client.as_ref().and_then(|c| c.id.as_deref()),
+                    Some("client:abc")
+                );
+                assert_eq!(
+                    w.client.as_ref().map(|c| c.reconnect_token.as_str()),
+                    Some("tok")
+                );
+            }
+            other => panic!("expected welcome, got {other:?}"),
+        }
+
+        let err = ApiError {
+            code: "method_not_found".to_owned(),
+            message: "unknown".to_owned(),
+            status: 404,
+        };
+        assert!(err.is_method_not_found());
+    }
+
+    #[test]
+    fn sanitizes_and_truncates_client_label_at_utf8_boundary() {
+        assert_eq!(
+            sanitize_client_label("  my-host\n"),
+            Some("my-host".to_owned())
+        );
+        assert_eq!(sanitize_client_label("\x1b\n  "), None);
+
+        let multibyte = format!("a{}", "é".repeat(40));
+        let label = sanitize_client_label(&multibyte).unwrap();
+        assert_eq!(label.len(), 63);
+        assert!(label.starts_with('a'));
     }
 }
