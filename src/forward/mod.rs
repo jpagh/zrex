@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod spec;
+pub mod store;
 pub mod tunnel;
 
 use std::collections::HashSet;
@@ -106,6 +107,14 @@ async fn run_new(
     .await
 }
 
+pub(crate) fn normalize_detected_host(address: &str) -> String {
+    match address {
+        "" | "0.0.0.0" | "*" => "127.0.0.1".to_owned(),
+        "::" => "::1".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 async fn run_open(
     server_config: &ServerConfig,
     session_selector: Option<String>,
@@ -161,28 +170,20 @@ async fn run_open(
             if detected.ports.len() > 1 {
                 println!("multiple listening ports in {selector}; specify one:");
                 for lp in &detected.ports {
-                    let host = if lp.address.is_empty() {
-                        "127.0.0.1"
-                    } else {
-                        &lp.address
-                    };
+                    let host = normalize_detected_host(&lp.address);
                     match &lp.process_label {
                         Some(proc_label) => println!(
                             "  {}  ({})",
-                            spec::format_host_port(host, lp.port),
+                            spec::format_host_port(&host, lp.port),
                             clean_one_line(proc_label)
                         ),
-                        None => println!("  {}", spec::format_host_port(host, lp.port)),
+                        None => println!("  {}", spec::format_host_port(&host, lp.port)),
                     }
                 }
                 return Ok(ExitCode::SUCCESS);
             }
             let lp = &detected.ports[0];
-            let host = match lp.address.as_str() {
-                "" | "0.0.0.0" | "*" => "127.0.0.1".to_owned(),
-                "::" => "::1".to_owned(),
-                other => other.to_owned(),
-            };
+            let host = normalize_detected_host(&lp.address);
             (
                 host.clone(),
                 lp.port,

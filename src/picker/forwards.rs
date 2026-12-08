@@ -3,7 +3,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use super::state::TextInput;
 use crate::forward::spec::{Direction, ForwardSpec, parse_forward_spec};
-use crate::forward::tunnel::{ForwardEntry, ForwardManager, list_server_forwards};
+use crate::forward::tunnel::{ForwardEntry, ForwardManager, ForwardState, list_server_forwards};
 use crate::rex::control::Control;
 use crate::rex::proto::ApiError;
 use crate::rex::{BlockRef, ServerAddress};
@@ -114,15 +114,21 @@ impl ForwardsView {
             .and_then(|idx| self.ports.get(idx))
     }
 
-    pub(super) fn is_port_forwarded(&self, port: u16) -> bool {
+    pub(super) fn active_forward_for_port(&self, port: u16) -> Option<&ForwardEntry> {
         let suffix = format!(":{port}");
-        self.forwards.iter().any(|fwd| {
-            fwd.flavor == "dial"
+        self.forwards.iter().find(|fwd| {
+            fwd.session_id == self.session_id
+                && fwd.state == ForwardState::Active
+                && fwd.flavor == "dial"
                 && fwd
                     .connect
                     .as_deref()
                     .is_some_and(|connect| connect.ends_with(&suffix))
         })
+    }
+
+    pub(super) fn is_port_forwarded(&self, port: u16) -> bool {
+        self.active_forward_for_port(port).is_some()
     }
 
     pub(super) fn apply_loaded(
@@ -176,25 +182,45 @@ impl ForwardsView {
             }
             (KeyCode::Enter, _) => {
                 if let Some(port) = self.selected_port().cloned() {
-                    ForwardsKeyResult::Action(ForwardsAction::ForwardPort {
-                        port,
-                        open_browser: false,
-                    })
+                    if self.active_forward_for_port(port.port).is_some() {
+                        ForwardsKeyResult::Handled
+                    } else {
+                        ForwardsKeyResult::Action(ForwardsAction::ForwardPort {
+                            port,
+                            open_browser: false,
+                        })
+                    }
                 } else {
                     ForwardsKeyResult::Handled
                 }
             }
             (KeyCode::Char('o' | 'O'), mods) if mods.difference(KeyModifiers::SHIFT).is_empty() => {
                 if let Some(port) = self.selected_port().cloned() {
-                    ForwardsKeyResult::Action(ForwardsAction::ForwardPort {
-                        port,
-                        open_browser: true,
-                    })
+                    if let Some(listen_addr) = self
+                        .active_forward_for_port(port.port)
+                        .and_then(|fwd| fwd.listen.as_deref())
+                        .filter(|addr| is_tcp_listen_addr(addr))
+                    {
+                        ForwardsKeyResult::Action(ForwardsAction::OpenForward {
+                            listen_addr: listen_addr.to_owned(),
+                        })
+                    } else if self.active_forward_for_port(port.port).is_some() {
+                        ForwardsKeyResult::Handled
+                    } else {
+                        ForwardsKeyResult::Action(ForwardsAction::ForwardPort {
+                            port,
+                            open_browser: true,
+                        })
+                    }
                 } else if let Some(fwd) = self.selected_forward()
+                    && fwd.state == ForwardState::Active
                     && fwd.flavor == "dial"
-                    && let Some(listen_addr) = fwd.listen.clone()
+                    && let Some(listen_addr) = fwd.listen.as_deref()
+                    && is_tcp_listen_addr(listen_addr)
                 {
-                    ForwardsKeyResult::Action(ForwardsAction::OpenForward { listen_addr })
+                    ForwardsKeyResult::Action(ForwardsAction::OpenForward {
+                        listen_addr: listen_addr.to_owned(),
+                    })
                 } else {
                     ForwardsKeyResult::Handled
                 }
@@ -255,7 +281,40 @@ pub(super) fn parse_custom_spec(raw: &str) -> Result<ForwardSpec> {
     parse_forward_spec(Direction::Local, trimmed)
 }
 
+fn is_tcp_listen_addr(addr: &str) -> bool {
+    !addr.is_empty()
+        && !addr.contains('/')
+        && !addr.starts_with('~')
+        && addr
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+}
+
+const FORWARDS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub(super) async fn fetch_forwards_view(
+    server: &ServerAddress,
+    server_name: &str,
+    session_id: &str,
+    block_id: Option<&str>,
+    manager: &ForwardManager,
+) -> (Vec<ForwardEntry>, Vec<ListeningPort>, Option<String>) {
+    match tokio::time::timeout(
+        FORWARDS_FETCH_TIMEOUT,
+        fetch_forwards_view_inner(server, server_name, session_id, block_id, manager),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => (
+            Vec::new(),
+            Vec::new(),
+            Some("timed out loading forwards".to_owned()),
+        ),
+    }
+}
+
+async fn fetch_forwards_view_inner(
     server: &ServerAddress,
     server_name: &str,
     session_id: &str,

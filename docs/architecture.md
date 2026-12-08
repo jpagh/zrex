@@ -24,7 +24,8 @@
 | `src/forward/mod.rs` | `zrex forward` (`fwd`) subcommand dispatch (`new`, `open`, `share`, `ssh-agent`, `ls`, `close`), multi-server listing, and table/JSON/quiet formatting |
 | `src/forward/spec.rs` | SSH-style `-L`/`-R` TCP and Unix socket spec parsing, `open`/`share` target parsing, and URL host/port rewriting |
 | `src/forward/tunnel.rs` | `com.superlogical.tunnel` block lifecycle, `ForwardManager`, TCP/Unix listener and dialer loops, reconnect backoff, and `list_server_forwards` |
-| `src/forward/browser.rs` | Cross-platform local browser launcher (`open`/`xdg-open`) for `zrex forward open` |
+| `src/forward/store.rs` | `$XDG_STATE_HOME/zrex/forwards.json` persistence and single-instance `forwards.lock` file locking for `zrex pick` |
+| `src/forward/browser.rs` | Cross-platform local browser launcher (`$BROWSER`, `open`/`xdg-open`) for `zrex forward open` and picker `o` |
 | `src/app/mod.rs` | Attach lifecycle: interruptible pre-attach connect, bootstrap, block ownership, sizing, VT stream priming, live pass-through loop, events, and detach-interruptible reconnection |
 | `src/app/replies.rs` | Host terminal theme representation, query batching, escape-sequence reply parser (`Replies`), and DA1 detection |
 | `src/app/keys.rs` | Detach-key and Alt-passthrough sequence parsing (legacy, Kitty CSI-u, xterm `modifyOtherKeys`) |
