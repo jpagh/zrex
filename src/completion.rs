@@ -13,6 +13,7 @@ use tokio::time::timeout;
 
 use crate::cli::{Arguments, Subcommand, ValueOption};
 use crate::config::{self, DetachKey, ServerConfig};
+use crate::forward::{self, tunnel};
 use crate::rex::ServerAddress;
 use crate::rex::control::Control;
 use crate::session;
@@ -198,6 +199,7 @@ fn zsh_quote(value: &str) -> String {
 }
 
 const COMPLETION_TIME: Duration = Duration::from_secs(2);
+const FORWARD_SUBCOMMANDS: [&str; 6] = ["new", "open", "share", "ssh-agent", "ls", "close"];
 
 #[derive(Debug, PartialEq, Eq)]
 enum Completion {
@@ -206,6 +208,13 @@ enum Completion {
     Servers,
     DetachKeys,
     Sessions,
+    ForwardSubcommands,
+    ForwardFlags {
+        subcommand: Option<String>,
+    },
+    Forwards {
+        session: Option<String>,
+    },
     Flags {
         attach: bool,
         detach_key: bool,
@@ -221,7 +230,113 @@ enum Completion {
     Nothing,
 }
 
-fn completion_context(current: &str, parsed: &Arguments) -> Completion {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForwardValueOption {
+    Server,
+    Session,
+    Opaque,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ForwardScan {
+    server: Option<String>,
+    session: Option<String>,
+    subcommand: Option<String>,
+    pending: Option<ForwardValueOption>,
+    early_command: bool,
+}
+
+fn forward_args_slice(words: &[String]) -> Option<&[String]> {
+    let mut idx = 0;
+    while idx < words.len() {
+        match words[idx].as_str() {
+            "-h" | "--help" | "-V" | "--version" => return None,
+            "-S" | "--server" | "-w" | "--window" | "-b" | "--block" | "-d" | "--detach-key"
+            | "--dir" => {
+                idx += 2;
+            }
+            "--install" => {
+                idx += 1;
+            }
+            other => {
+                return (Subcommand::parse(other) == Some(Subcommand::Forward))
+                    .then(|| &words[idx + 1..]);
+            }
+        }
+    }
+    None
+}
+
+fn scan_forward_args(args: &[String], initial_server: Option<&str>) -> ForwardScan {
+    let mut scan = ForwardScan {
+        server: initial_server.map(str::to_owned),
+        ..ForwardScan::default()
+    };
+    for arg in args {
+        if let Some(option) = scan.pending.take() {
+            match option {
+                ForwardValueOption::Server => scan.server = Some(arg.clone()),
+                ForwardValueOption::Session => scan.session = Some(arg.clone()),
+                ForwardValueOption::Opaque => {}
+            }
+            continue;
+        }
+        match arg.as_str() {
+            "-h" | "--help" | "-V" | "--version" => {
+                scan.early_command = true;
+                break;
+            }
+            "-S" | "--server" => scan.pending = Some(ForwardValueOption::Server),
+            "-s" | "--session" if scan.subcommand.is_some() => {
+                scan.pending = Some(ForwardValueOption::Session);
+            }
+            "-L" | "--local" | "-R" | "--remote" if scan.subcommand.as_deref() == Some("new") => {
+                scan.pending = Some(ForwardValueOption::Opaque);
+            }
+            "-b" | "--bind" | "-p" | "--port"
+                if matches!(scan.subcommand.as_deref(), Some("open" | "share")) =>
+            {
+                scan.pending = Some(ForwardValueOption::Opaque);
+            }
+            "--agent" if scan.subcommand.as_deref() == Some("ssh-agent") => {
+                scan.pending = Some(ForwardValueOption::Opaque);
+            }
+            _ if arg.starts_with('-') => {}
+            _ if scan.subcommand.is_none() => scan.subcommand = Some(arg.clone()),
+            _ => {}
+        }
+    }
+    scan
+}
+
+fn forward_completion_context(current: &str, scan: &ForwardScan) -> Completion {
+    if scan.early_command {
+        return Completion::Nothing;
+    }
+    match scan.pending {
+        Some(ForwardValueOption::Server) => return Completion::Servers,
+        Some(ForwardValueOption::Session) => return Completion::Sessions,
+        Some(ForwardValueOption::Opaque) => return Completion::Nothing,
+        None => {}
+    }
+    if current.starts_with('-') {
+        return Completion::ForwardFlags {
+            subcommand: scan.subcommand.clone(),
+        };
+    }
+    match scan.subcommand.as_deref() {
+        None => Completion::ForwardSubcommands,
+        Some("close") => Completion::Forwards {
+            session: scan.session.clone(),
+        },
+        Some("new" | "open" | "share" | "ssh-agent" | "ls") => Completion::ForwardFlags {
+            subcommand: scan.subcommand.clone(),
+        },
+        Some(_) => Completion::Nothing,
+    }
+}
+
+fn completion_context(current: &str, parsed: &Arguments, words: &[String]) -> Completion {
     if parsed.early_command.is_some() {
         return Completion::Nothing;
     }
@@ -249,7 +364,7 @@ fn completion_context(current: &str, parsed: &Arguments) -> Completion {
         None | Some(Some(Subcommand::Attach | Subcommand::Pick))
     );
     let completion = matches!(subcommand, Some(Some(Subcommand::Completion)));
-    if current.starts_with('-') {
+    if !matches!(subcommand, Some(Some(Subcommand::Forward))) && current.starts_with('-') {
         return Completion::Flags {
             attach,
             detach_key,
@@ -258,6 +373,11 @@ fn completion_context(current: &str, parsed: &Arguments) -> Completion {
     }
     match subcommand {
         None => Completion::Commands,
+        Some(Some(Subcommand::Forward)) => {
+            let forward_args = forward_args_slice(words).unwrap_or(&[]);
+            let scan = scan_forward_args(forward_args, parsed.server.as_deref());
+            forward_completion_context(current, &scan)
+        }
         Some(Some(Subcommand::Completion)) if parsed.target.is_none() => Completion::Shells,
         Some(Some(Subcommand::Attach | Subcommand::Kill)) if parsed.target.is_none() => {
             Completion::Sessions
@@ -291,11 +411,29 @@ pub(crate) async fn complete(mut args: impl Iterator<Item = String>) {
     let Some(current) = args.next() else {
         return;
     };
-    let Ok(parsed) = Arguments::scan(args) else {
-        return;
+    let words: Vec<String> = args.collect();
+    for candidate in complete_candidates(&current, &words, env::var("REX_SERVER").ok()).await {
+        println!("{candidate}");
+    }
+}
+
+async fn complete_candidates(
+    current: &str,
+    words: &[String],
+    env_server: Option<String>,
+) -> Vec<String> {
+    let Ok(parsed) = Arguments::scan(words.iter().cloned()) else {
+        return Vec::new();
     };
-    let candidates = match completion_context(&current, &parsed) {
-        Completion::Nothing => return,
+    let effective_server =
+        if parsed.command.as_deref().and_then(Subcommand::parse) == Some(Subcommand::Forward) {
+            let forward_args = forward_args_slice(words).unwrap_or(&[]);
+            scan_forward_args(forward_args, parsed.server.as_deref()).server
+        } else {
+            parsed.server.clone()
+        };
+    let candidates = match completion_context(current, &parsed, words) {
+        Completion::Nothing => return Vec::new(),
         Completion::Commands => Subcommand::COMPLETION_NAMES
             .into_iter()
             .map(str::to_owned)
@@ -306,14 +444,17 @@ pub(crate) async fn complete(mut args: impl Iterator<Item = String>) {
             .into_iter()
             .map(str::to_owned)
             .collect(),
+        Completion::ForwardSubcommands => {
+            FORWARD_SUBCOMMANDS.into_iter().map(str::to_owned).collect()
+        }
+        Completion::ForwardFlags { subcommand } => forward_flags(subcommand.as_deref()),
         Completion::Flags {
             attach,
             detach_key,
             completion,
         } => flags(attach, detach_key, completion),
         context => {
-            let server_config =
-                ServerConfig::from_sources(parsed.server, env::var("REX_SERVER").ok());
+            let server_config = ServerConfig::from_sources(effective_server, env_server);
             let Ok(Some(candidates)) = timeout(COMPLETION_TIME, async {
                 let (mut ctrl, _events) = match server_config {
                     ServerConfig::Default => {
@@ -327,6 +468,9 @@ pub(crate) async fn complete(mut args: impl Iterator<Item = String>) {
                 };
                 Some(match context {
                     Completion::Sessions => session_candidates(&mut ctrl).await,
+                    Completion::Forwards { session } => {
+                        forward_candidates(&mut ctrl, session.as_deref()).await
+                    }
                     Completion::Windows { session } => {
                         window_candidates(&mut ctrl, session.as_deref()).await
                     }
@@ -338,22 +482,88 @@ pub(crate) async fn complete(mut args: impl Iterator<Item = String>) {
             })
             .await
             else {
-                return;
+                return Vec::new();
             };
             candidates
         }
     };
-    for candidate in filter_completion_candidates(candidates, &current) {
-        println!("{candidate}");
-    }
+    filter_completion_candidates(candidates, current)
 }
 
 fn filter_completion_candidates(candidates: Vec<String>, current: &str) -> Vec<String> {
     let prefix = current.to_lowercase();
     sanitize_candidates(candidates)
         .into_iter()
-        .filter(|candidate| candidate.to_lowercase().starts_with(&prefix))
+        .filter(|candidate| {
+            let value = candidate.split('\t').next().unwrap_or(candidate);
+            value.to_lowercase().starts_with(&prefix)
+        })
         .collect()
+}
+
+fn forward_flags(subcommand: Option<&str>) -> Vec<String> {
+    let mut flags: Vec<String> = ["-S", "--server", "-h", "--help", "-V", "--version"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    match subcommand {
+        Some("new") => {
+            flags.extend(
+                [
+                    "-s",
+                    "--session",
+                    "-L",
+                    "--local",
+                    "-R",
+                    "--remote",
+                    "-v",
+                    "--verbose",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        Some("open") => {
+            flags.extend(
+                [
+                    "-s",
+                    "--session",
+                    "-b",
+                    "--bind",
+                    "-p",
+                    "--port",
+                    "--url-only",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        Some("share") => {
+            flags.extend(["-s", "--session", "-b", "--bind", "-p", "--port"].map(str::to_owned));
+        }
+        Some("ssh-agent") => {
+            flags.extend(["-s", "--session", "--agent"].map(str::to_owned));
+        }
+        Some("ls") => {
+            flags.extend(
+                [
+                    "-s",
+                    "--session",
+                    "-A",
+                    "--all",
+                    "--json",
+                    "-q",
+                    "--quiet",
+                    "--short",
+                    "--short=false",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        Some("close") => {
+            flags.extend(["-s", "--session", "--orphaned", "--all"].map(str::to_owned));
+        }
+        _ => {}
+    }
+    flags
 }
 
 fn flags(attach: bool, detach_key: bool, completion: bool) -> Vec<String> {
@@ -479,14 +689,63 @@ fn block_candidates_from(view: &Value, window_selector: Option<&str>) -> Vec<Str
     sanitize_candidates(candidates)
 }
 
+async fn forward_candidates(ctrl: &mut Control, session_filter: Option<&str>) -> Vec<String> {
+    let Ok(entries) = tunnel::list_server_forwards(ctrl, None, session_filter).await else {
+        return Vec::new();
+    };
+    forward_candidates_from(&entries)
+}
+
+fn forward_candidates_from(entries: &[tunnel::ForwardEntry]) -> Vec<String> {
+    sanitize_candidates(entries.iter().map(|entry| {
+        let id = forward::short_block_id(&entry.block_id);
+        let listen = entry
+            .listen
+            .as_deref()
+            .map(clean_one_line)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if entry.ssh_agent {
+                    "ssh-agent".to_owned()
+                } else {
+                    "-".to_owned()
+                }
+            });
+        let connect = entry
+            .connect
+            .as_deref()
+            .map(clean_one_line)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_owned());
+        format!("{id}\t{} {listen} -> {connect}", entry.direction())
+    }))
+}
+
 fn sanitize_candidates(items: impl IntoIterator<Item = String>) -> Vec<String> {
     dedupe(
         items
             .into_iter()
-            .map(|item| clean_one_line(&item))
-            .filter(|item| !item.is_empty())
+            .filter_map(|item| sanitize_candidate(&item))
             .collect(),
     )
+}
+
+fn sanitize_candidate(item: &str) -> Option<String> {
+    if let Some((value, desc)) = item.split_once('\t') {
+        let value = clean_one_line(value);
+        if value.is_empty() {
+            return None;
+        }
+        let desc = clean_one_line(desc);
+        if desc.is_empty() {
+            Some(value)
+        } else {
+            Some(format!("{value}\t{desc}"))
+        }
+    } else {
+        let value = clean_one_line(item);
+        (!value.is_empty()).then_some(value)
+    }
 }
 
 fn dedupe(items: Vec<String>) -> Vec<String> {
@@ -522,22 +781,33 @@ mod tests {
             "--window",
         ]);
         let parsed = Arguments::scan(words.clone()).unwrap();
-        assert_eq!(completion_context("", &parsed), Completion::Sessions);
+        assert_eq!(
+            completion_context("", &parsed, &words),
+            Completion::Sessions
+        );
         assert_eq!(parsed.server.as_deref(), Some("https://last"));
         assert_eq!(
             ServerConfig::from_sources(parsed.server, None),
             parse_args(words, None).unwrap().0
         );
 
-        let parsed = Arguments::scan(args(&["attach", "--window", "--server"])).unwrap();
+        let words = args(&["attach", "--window", "--server"]);
+        let parsed = Arguments::scan(words.clone()).unwrap();
         assert_eq!(parsed.server, None);
-        assert_eq!(completion_context("", &parsed), Completion::Sessions);
+        assert_eq!(
+            completion_context("", &parsed, &words),
+            Completion::Sessions
+        );
     }
 
     #[test]
     fn chooses_completion_from_the_words_so_far() {
         fn completion_context(current: &str, words: &[String]) -> Completion {
-            super::completion_context(current, &Arguments::scan(words.iter().cloned()).unwrap())
+            super::completion_context(
+                current,
+                &Arguments::scan(words.iter().cloned()).unwrap(),
+                words,
+            )
         }
         assert_eq!(completion_context("", &[]), Completion::Commands);
         assert_eq!(completion_context("", &args(&["a"])), Completion::Sessions);
@@ -667,6 +937,48 @@ mod tests {
         );
         assert!(Subcommand::COMPLETION_NAMES.contains(&"p"));
         assert!(Subcommand::COMPLETION_NAMES.contains(&"pick"));
+        assert!(Subcommand::COMPLETION_NAMES.contains(&"forward"));
+        assert!(Subcommand::COMPLETION_NAMES.contains(&"fwd"));
+        assert_eq!(
+            completion_context("", &args(&["forward"])),
+            Completion::ForwardSubcommands
+        );
+        assert_eq!(
+            completion_context("", &args(&["fwd"])),
+            Completion::ForwardSubcommands
+        );
+        assert_eq!(
+            completion_context("", &args(&["forward", "new", "-s"])),
+            Completion::Sessions
+        );
+        assert_eq!(
+            completion_context("", &args(&["fwd", "ls", "--session"])),
+            Completion::Sessions
+        );
+        assert_eq!(
+            completion_context("", &args(&["forward", "close"])),
+            Completion::Forwards { session: None }
+        );
+        assert_eq!(
+            completion_context("", &args(&["forward", "close", "-s", "work"])),
+            Completion::Forwards {
+                session: Some("work".to_owned()),
+            }
+        );
+        assert_eq!(
+            completion_context("-", &args(&["forward", "new"])),
+            Completion::ForwardFlags {
+                subcommand: Some("new".to_owned()),
+            }
+        );
+        assert_eq!(
+            completion_context("", &args(&["forward", "open", "-S"])),
+            Completion::Servers
+        );
+        assert_eq!(
+            completion_context("", &args(&["forward", "new", "-L"])),
+            Completion::Nothing
+        );
         assert!(flags(false, false, true).contains(&"--install".to_owned()));
         assert!(flags(false, false, true).contains(&"--dir".to_owned()));
         assert!(!flags(false, false, false).contains(&"--install".to_owned()));
@@ -827,6 +1139,7 @@ mod tests {
             Subcommand::List,
             Subcommand::Pick,
             Subcommand::Attach,
+            Subcommand::Forward,
             Subcommand::Kill,
             Subcommand::Completion,
         ] {
@@ -834,6 +1147,7 @@ mod tests {
                 Subcommand::List
                 | Subcommand::Pick
                 | Subcommand::Attach
+                | Subcommand::Forward
                 | Subcommand::Kill
                 | Subcommand::Completion => {
                     assert!(
@@ -1013,5 +1327,194 @@ mod tests {
         assert_eq!(entries, vec![OsString::from("zrex")]);
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn top_level_completion_includes_forward_and_fwd() {
+        let candidates = complete_candidates("", &[], None).await;
+        assert!(candidates.contains(&"forward".to_owned()));
+        assert!(candidates.contains(&"fwd".to_owned()));
+
+        let filtered = complete_candidates("f", &[], None).await;
+        assert_eq!(filtered, vec!["forward", "fwd"]);
+    }
+
+    #[tokio::test]
+    async fn forward_subcommand_completion_suggests_all_six_subcommands() {
+        let expected = vec!["new", "open", "share", "ssh-agent", "ls", "close"];
+        assert_eq!(
+            complete_candidates("", &args(&["forward"]), None).await,
+            expected
+        );
+        assert_eq!(
+            complete_candidates("", &args(&["fwd"]), None).await,
+            expected
+        );
+        assert_eq!(
+            complete_candidates("s", &args(&["forward"]), None).await,
+            vec!["share", "ssh-agent"]
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_close_completion_queries_live_forward_ids_from_mock_server() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        use crate::rex::test_support::{accept_ws, bind_tcp, handshake_control};
+
+        let (listener, _addr) = bind_tcp().await;
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut ws = accept_ws(stream).await;
+                    if handshake_control(&mut ws, None).await.is_none() {
+                        return;
+                    }
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(text) = msg else { continue };
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let payload = match method {
+                            "session.attach_all" | "session.list" => json!({
+                                "sessions": [
+                                    {"session_id": "session:s1", "label": "work"},
+                                    {"session_id": "session:s2", "label": "play"},
+                                ]
+                            }),
+                            "session.list_blocks" => {
+                                let sid = req["payload"]["session_id"].as_str().unwrap_or("");
+                                if sid == "session:s1" {
+                                    json!({
+                                        "blocks": [{
+                                            "block_id": "block:0123456789abcdef",
+                                            "creator_name": "com.superlogical.tunnel",
+                                            "owner": "client:c1",
+                                        }]
+                                    })
+                                } else {
+                                    json!({
+                                        "blocks": [{
+                                            "block_id": "block:9999999999fedcba",
+                                            "creator_name": "com.superlogical.tunnel",
+                                            "owner": "client:c2",
+                                        }]
+                                    })
+                                }
+                            }
+                            "session.list_clients" => json!({
+                                "clients": [
+                                    {"client_id": "client:c1", "label": "laptop", "connection_state": "connected"},
+                                    {"client_id": "client:c2", "label": "desktop", "connection_state": "connected"},
+                                ]
+                            }),
+                            "com.superlogical.tunnel.info" => {
+                                let bid = req["payload"]["block_id"].as_str().unwrap_or("");
+                                if bid.ends_with("abcdef") {
+                                    json!({
+                                        "flavor": "dial",
+                                        "client_address": "127.0.0.1:8080",
+                                        "target": "localhost:3000",
+                                        "connections": 1,
+                                        "ssh_agent": false,
+                                    })
+                                } else {
+                                    json!({
+                                        "flavor": "listen",
+                                        "address": "127.0.0.1:9000",
+                                        "client_target": "localhost:4000",
+                                        "connections": 0,
+                                        "ssh_agent": false,
+                                    })
+                                }
+                            }
+                            _ => json!({}),
+                        };
+                        let _ = ws
+                            .send(Message::text(
+                                json!({
+                                    "type": "response",
+                                    "id": req["id"],
+                                    "seq": 1,
+                                    "payload": payload,
+                                })
+                                .to_string(),
+                            ))
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let all = complete_candidates("", &args(&["-S", &url, "forward", "close"]), None).await;
+        assert_eq!(
+            all,
+            vec![
+                "abcdef\tclient -> server 127.0.0.1:8080 -> localhost:3000",
+                "fedcba\tserver -> client 127.0.0.1:9000 -> localhost:4000",
+            ]
+        );
+
+        let scoped = complete_candidates(
+            "abc",
+            &args(&["forward", "close", "-S", &url, "-s", "work"]),
+            None,
+        )
+        .await;
+        assert_eq!(
+            scoped,
+            vec!["abcdef\tclient -> server 127.0.0.1:8080 -> localhost:3000"]
+        );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn embedded_completion_scripts_include_forward_subcommands_and_flags() {
+        let required_tokens = [
+            "forward",
+            "fwd",
+            "new",
+            "open",
+            "share",
+            "ssh-agent",
+            "ls",
+            "close",
+            "-s",
+            "--session",
+            "-L",
+            "--local",
+            "-R",
+            "--remote",
+            "-b",
+            "--bind",
+            "-p",
+            "--port",
+            "--url-only",
+            "--agent",
+            "-A",
+            "--all",
+            "--json",
+            "-q",
+            "--quiet",
+            "--short",
+            "--orphaned",
+            "-v",
+            "--verbose",
+        ];
+        for name in Shell::NAMES {
+            let shell = Shell::parse(name).unwrap_or_else(|| panic!("unknown shell {name}"));
+            let script = shell.script();
+            for token in required_tokens {
+                assert!(
+                    script.contains(token),
+                    "{name} completion script missing `{token}`"
+                );
+            }
+        }
     }
 }

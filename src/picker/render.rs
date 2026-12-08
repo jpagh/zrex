@@ -11,6 +11,7 @@ use crossterm::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use super::forwards::ForwardsView;
 use super::model::{ProgramState, SessionChoice};
 use super::state::{AttachView, Feedback, ManageChoice, Mode, PickerState, StepEvent, TextInput};
 use super::style::{
@@ -23,6 +24,8 @@ use super::tree::{
 };
 use super::{PickerDiscoveryStream, format_warnings_summary};
 use crate::config::{DetachKey, PickerLayout};
+use crate::forward::tunnel::{ForwardEntry, ForwardState};
+use crate::session::ListeningPort;
 use crate::text::truncate_with_ellipsis;
 
 const MIN_INPUT_WIDTH: usize = 12;
@@ -51,6 +54,14 @@ impl PickerState {
             && self.servers.is_empty()
             && self.loading_message().is_some();
         let banner = self.feedback.clone().or_else(|| {
+            if let Mode::Forwards(view) = &self.mode
+                && let Some(err) = &view.error
+            {
+                return Some(Feedback {
+                    text: err.clone(),
+                    is_error: true,
+                });
+            }
             if let Some(warn) = format_warnings_summary(&self.discovery_warnings) {
                 let text = if !loading_in_body && let Some(loading) = self.loading_message() {
                     format!("{warn} · {loading}")
@@ -184,72 +195,32 @@ impl PickerState {
                     PickerLayout::Compact => "tree",
                     PickerLayout::Tree => "compact",
                 };
+                let fwd_badge = format_active_forwards_badge(self.active_forwards_count);
                 let (prompt, prompt_color) = match self.view {
                     AttachView::All => {
-                        let full = format!(
-                            "Attach (Ctrl-G agents, Ctrl-V {layout_hint}, Ctrl-N session, Ctrl-T window, Ctrl-R rename, Ctrl-K kill, Esc)> "
+                        let prompt = attach_mode_prompt(
+                            "Attach",
+                            "agents",
+                            layout_hint,
+                            width,
+                            !self.servers.is_empty(),
+                            !self.sessions.is_empty(),
+                            fwd_badge.as_deref(),
+                            false,
                         );
-                        let medium = format!(
-                            "Attach (^G agents, ^V {layout_hint}, ^N session, ^T window, ^R rename, ^K kill, Esc)> "
-                        );
-                        let prompt = if self.servers.is_empty() {
-                            choose_prompt(width, &["Attach (Esc)> ", "Attach> "]).to_owned()
-                        } else if self.sessions.is_empty() {
-                            choose_prompt(
-                                width,
-                                &[
-                                    "Attach (Ctrl-N new session, Esc)> ",
-                                    "Attach (^N/Esc)> ",
-                                    "Attach> ",
-                                ],
-                            )
-                            .to_owned()
-                        } else {
-                            choose_prompt(
-                                width,
-                                &[
-                                    &full,
-                                    &medium,
-                                    "Attach (^G/^V/^N/^T/^R/^K/Esc)> ",
-                                    "Attach> ",
-                                ],
-                            )
-                            .to_owned()
-                        };
                         (prompt, Color::DarkCyan)
                     }
                     AttachView::Agents => {
-                        let full = format!(
-                            "Agents (Ctrl-G all, Ctrl-V {layout_hint}, Ctrl-N session, Ctrl-T window, Ctrl-R rename, Ctrl-K kill, Esc: back)> "
+                        let prompt = attach_mode_prompt(
+                            "Agents",
+                            "all",
+                            layout_hint,
+                            width,
+                            !self.servers.is_empty(),
+                            !self.sessions.is_empty(),
+                            fwd_badge.as_deref(),
+                            true,
                         );
-                        let medium = format!(
-                            "Agents (^G all, ^V {layout_hint}, ^N session, ^T window, ^R rename, ^K kill, Esc)> "
-                        );
-                        let prompt = if self.servers.is_empty() {
-                            choose_prompt(width, &["Agents (Ctrl-G all, Esc: back)> ", "Agents> "])
-                                .to_owned()
-                        } else if self.sessions.is_empty() {
-                            choose_prompt(
-                                width,
-                                &[
-                                    "Agents (Ctrl-G all, Ctrl-N new session, Esc: back)> ",
-                                    "Agents (^G all, ^N/Esc)> ",
-                                    "Agents> ",
-                                ],
-                            )
-                            .to_owned()
-                        } else {
-                            choose_prompt(
-                                width,
-                                &[
-                                    &full,
-                                    &medium,
-                                    "Agents (^G/^V/^N/^T/^R/^K/Esc)> ",
-                                    "Agents> ",
-                                ],
-                            )
-                            .to_owned()
-                        };
                         (prompt, Color::DarkMagenta)
                     }
                 };
@@ -398,6 +369,9 @@ impl PickerState {
                 };
                 (prompt, String::new(), 0, Color::DarkRed)
             }
+            Mode::Forwards(view) => {
+                render_forwards_mode(out, view, rows, width, list_rows, use_color)?
+            }
         };
 
         if show_banner && let Some(banner) = banner {
@@ -410,6 +384,262 @@ impl PickerState {
         queue!(out, MoveTo((prompt.width() + offset) as u16, 0))?;
         out.flush()
     }
+}
+
+fn format_active_forwards_badge(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "{count} {} active",
+            if count == 1 { "forward" } else { "forwards" }
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_mode_prompt(
+    title: &str,
+    view_toggle: &str,
+    layout_hint: &str,
+    width: usize,
+    has_servers: bool,
+    has_sessions: bool,
+    fwd_badge: Option<&str>,
+    is_agents: bool,
+) -> String {
+    let head = match fwd_badge {
+        Some(badge) => format!("{title} [{badge}]"),
+        None => title.to_owned(),
+    };
+    let esc_full = if is_agents { "Esc: back" } else { "Esc" };
+    let fallback = format!("{head}> ");
+    let bare = format!("{title}> ");
+    if !has_servers {
+        let full = if is_agents {
+            format!("{head} (Ctrl-G {view_toggle}, {esc_full})> ")
+        } else {
+            format!("{head} ({esc_full})> ")
+        };
+        return choose_prompt(width, &[&full, &fallback, &bare]).to_owned();
+    }
+    if !has_sessions {
+        let full = if is_agents {
+            format!("{head} (Ctrl-G {view_toggle}, Ctrl-N new session, {esc_full})> ")
+        } else {
+            format!("{head} (Ctrl-N new session, {esc_full})> ")
+        };
+        let short = if is_agents {
+            format!("{head} (^G {view_toggle}, ^N/Esc)> ")
+        } else {
+            format!("{head} (^N/Esc)> ")
+        };
+        return choose_prompt(width, &[&full, &short, &fallback, &bare]).to_owned();
+    }
+    let full = format!(
+        "{head} (Ctrl-G {view_toggle}, Ctrl-V {layout_hint}, Ctrl-N session, Ctrl-T window, Ctrl-R rename, Ctrl-K kill, Ctrl-F forwards, {esc_full})> "
+    );
+    let medium = format!(
+        "{head} (^G {view_toggle}, ^V {layout_hint}, ^N session, ^T window, ^R rename, ^K kill, ^F fwd, Esc)> "
+    );
+    let compact = format!("{head} (^G/^V/^N/^T/^R/^K/^F/Esc)> ");
+    choose_prompt(width, &[&full, &medium, &compact, &fallback, &bare]).to_owned()
+}
+
+enum ForwardsLine {
+    Header(&'static str),
+    Empty(&'static str),
+    Forward {
+        row_index: usize,
+        entry_index: usize,
+    },
+    Port {
+        row_index: usize,
+        port_index: usize,
+    },
+}
+
+const FORWARDS_LEGEND: &str =
+    "Enter forward  o open  n custom  a ssh-agent  d close  r refresh  Esc back";
+
+fn render_forwards_mode(
+    out: &mut impl Write,
+    view: &mut ForwardsView,
+    rows: u16,
+    width: usize,
+    list_rows: usize,
+    use_color: bool,
+) -> io::Result<(String, String, usize, Color)> {
+    let show_legend = list_rows >= 2 && width > 2;
+    let body_rows = if show_legend {
+        list_rows - 1
+    } else {
+        list_rows
+    };
+
+    if rows > 1 && width > 2 {
+        if view.loading {
+            queue!(out, MoveTo(0, 1))?;
+            render_hint(out, "Loading forwards and listening ports…", width - 2)?;
+        } else {
+            let mut lines = Vec::new();
+            lines.push(ForwardsLine::Header("Active Forwards"));
+            if view.forwards.is_empty() {
+                lines.push(ForwardsLine::Empty("No active forwards"));
+            } else {
+                for entry_index in 0..view.forwards.len() {
+                    lines.push(ForwardsLine::Forward {
+                        row_index: entry_index,
+                        entry_index,
+                    });
+                }
+            }
+            lines.push(ForwardsLine::Header("Listening Ports"));
+            if view.block_id.is_none() {
+                lines.push(ForwardsLine::Empty("No terminal selected"));
+            } else if view.ports.is_empty() {
+                lines.push(ForwardsLine::Empty("No listening TCP ports detected"));
+            } else {
+                for port_index in 0..view.ports.len() {
+                    lines.push(ForwardsLine::Port {
+                        row_index: view.forwards.len() + port_index,
+                        port_index,
+                    });
+                }
+            }
+
+            view.first = scroll_tree_rows(
+                view.first,
+                &lines,
+                body_rows,
+                |line| {
+                    matches!(
+                        line,
+                        ForwardsLine::Forward { .. } | ForwardsLine::Port { .. }
+                    )
+                },
+                |line| {
+                    matches!(
+                        line,
+                        ForwardsLine::Forward { row_index, .. }
+                            | ForwardsLine::Port { row_index, .. }
+                            if *row_index == view.selected
+                    )
+                },
+            );
+
+            for (line_idx, entry) in lines.iter().skip(view.first).take(body_rows).enumerate() {
+                queue!(out, MoveTo(0, (line_idx + 1) as u16))?;
+                match entry {
+                    ForwardsLine::Header(title) => {
+                        let spans = vec![StyledSpan {
+                            role: StyleRole::Server,
+                            text: truncate_with_ellipsis(title, width - 2),
+                            search_offset: None,
+                        }];
+                        render_row(out, &spans, &[], false, use_color)?;
+                    }
+                    ForwardsLine::Empty(text) => {
+                        render_hint(out, text, width - 2)?;
+                    }
+                    ForwardsLine::Forward {
+                        row_index,
+                        entry_index,
+                    } => {
+                        let spans = format_forward_row(&view.forwards[*entry_index], width - 2);
+                        render_row(out, &spans, &[], *row_index == view.selected, use_color)?;
+                    }
+                    ForwardsLine::Port {
+                        row_index,
+                        port_index,
+                    } => {
+                        let port = &view.ports[*port_index];
+                        let forwarded = view.is_port_forwarded(port.port);
+                        let spans = format_port_row(port, forwarded, width - 2);
+                        render_row(out, &spans, &[], *row_index == view.selected, use_color)?;
+                    }
+                }
+            }
+        }
+
+        if show_legend {
+            queue!(out, MoveTo(0, (body_rows + 1) as u16))?;
+            render_hint(out, FORWARDS_LEGEND, width - 2)?;
+        }
+    }
+
+    if let Some(input) = &view.custom_input {
+        let prompt = choose_prompt(
+            width,
+            &[
+                "Forward spec (-L/-R, default -L, Esc: cancel)> ",
+                "Forward spec (Esc: cancel)> ",
+                "Forward> ",
+            ],
+        )
+        .to_owned();
+        let (displayed, offset) = input.visible(width.saturating_sub(prompt.width()));
+        Ok((prompt, displayed, offset, Color::DarkCyan))
+    } else {
+        let full = format!("Forwards [{}] {}", view.server_name, view.session_label);
+        let short = format!("Forwards [{}]", view.server_name);
+        let prompt = choose_prompt_with_tail(width, 0, &[&full, &short, "Forwards"]).to_owned();
+        Ok((prompt, String::new(), 0, Color::DarkCyan))
+    }
+}
+
+fn format_forward_row(entry: &ForwardEntry, max_width: usize) -> Vec<StyledSpan> {
+    let dir = if entry.ssh_agent {
+        "ssh-agent"
+    } else if entry.flavor == "dial" {
+        "-L"
+    } else {
+        "-R"
+    };
+    let listen = entry.listen.as_deref().unwrap_or("-");
+    let connect = entry.connect.as_deref().unwrap_or("-");
+    let mut parts = format!(
+        "{:<8} {:<9} {} -> {} ({} {})",
+        entry.state.as_str(),
+        dir,
+        listen,
+        connect,
+        entry.connections,
+        if entry.connections == 1 {
+            "conn"
+        } else {
+            "conns"
+        },
+    );
+    if entry.owned_locally {
+        parts.push_str(" [local]");
+    }
+    let role = match entry.state {
+        ForwardState::Active => StyleRole::Label,
+        ForwardState::Away => StyleRole::Status(ProgramState::Blocked),
+        ForwardState::Orphaned => StyleRole::Status(ProgramState::Error),
+    };
+    vec![StyledSpan {
+        role,
+        text: truncate_with_ellipsis(&parts, max_width),
+        search_offset: None,
+    }]
+}
+
+fn format_port_row(port: &ListeningPort, forwarded: bool, max_width: usize) -> Vec<StyledSpan> {
+    let mut text = format!(":{:<5} {}", port.port, port.address);
+    if let Some(proc_label) = &port.process_label
+        && !proc_label.is_empty()
+    {
+        text.push_str("  ");
+        text.push_str(proc_label);
+    }
+    if forwarded {
+        text.push_str(" [forwarded]");
+    }
+    vec![StyledSpan {
+        role: StyleRole::Label,
+        text: truncate_with_ellipsis(&text, max_width),
+        search_offset: None,
+    }]
 }
 
 struct CreatePromptCopy<'a> {
@@ -633,15 +863,20 @@ fn choose_prompt_with_tail<'a>(width: usize, min_tail: usize, candidates: &[&'a 
     if width > 2 { "> " } else { "" }
 }
 
-pub(super) fn is_quit_key(code: KeyCode, modifiers: KeyModifiers, detach_key: DetachKey) -> bool {
+pub(super) fn is_ctrl_c(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::CONTROL)
+        && !modifiers.contains(KeyModifiers::ALT)
+        && !modifiers.contains(KeyModifiers::SUPER)
+        && !modifiers.contains(KeyModifiers::SHIFT)
+        && matches!(code, KeyCode::Char('c' | 'C'))
+}
+
+pub(super) fn is_detach_key(code: KeyCode, modifiers: KeyModifiers, detach_key: DetachKey) -> bool {
     if !modifiers.contains(KeyModifiers::CONTROL)
         || modifiers.contains(KeyModifiers::ALT)
         || modifiers.contains(KeyModifiers::SUPER)
     {
         return false;
-    }
-    if matches!(code, KeyCode::Char('c' | 'C')) && !modifiers.contains(KeyModifiers::SHIFT) {
-        return true;
     }
     let Some(ctrl_byte) = detach_key.ctrl_byte() else {
         return false;
@@ -664,6 +899,10 @@ pub(super) fn is_quit_key(code: KeyCode, modifiers: KeyModifiers, detach_key: De
         0x1f => matches!(code, KeyCode::Char('_' | '7' | '/' | '-')),
         _ => false,
     }
+}
+
+pub(super) fn is_quit_key(code: KeyCode, modifiers: KeyModifiers, detach_key: DetachKey) -> bool {
+    is_ctrl_c(code, modifiers) || is_detach_key(code, modifiers, detach_key)
 }
 
 /// Drains any input already queued in the terminal buffer (while raw mode is
@@ -717,7 +956,7 @@ impl Screen {
         state.render(out, columns, rows, self.use_color)
     }
 
-    pub(super) fn step(
+    pub(super) async fn step(
         &mut self,
         state: &mut PickerState,
         has_pending_updates: bool,
@@ -725,25 +964,49 @@ impl Screen {
     ) -> io::Result<StepEvent> {
         let mut out = io::stdout();
         self.render(&mut out, state)?;
+
+        let mut tick = tokio::time::interval(Duration::from_millis(16));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let refresh_sleep = refresh_at.map(|deadline| {
+            Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
+                deadline,
+            )))
+        });
+        tokio::pin!(refresh_sleep);
+
         loop {
-            if let Some(deadline) = refresh_at {
-                let now = std::time::Instant::now();
-                if now >= deadline {
+            if let Some(deadline) = refresh_at
+                && std::time::Instant::now() >= deadline
+            {
+                return Ok(StepEvent::AutoRefresh);
+            }
+            tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(sleep) = refresh_sleep.as_mut().as_pin_mut() {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
                     return Ok(StepEvent::AutoRefresh);
                 }
-                if !event::poll(deadline - now)? {
-                    return Ok(StepEvent::AutoRefresh);
+                _ = tick.tick() => {
+                    let mut dirty = false;
+                    while event::poll(Duration::ZERO)? {
+                        let (event_dirty, step) = handle_event(state, event::read()?);
+                        if let Some(step) = step {
+                            return Ok(step);
+                        }
+                        if has_pending_updates && state.is_attach_mode() {
+                            return Ok(StepEvent::FlushPending);
+                        }
+                        dirty |= event_dirty;
+                    }
+                    if dirty {
+                        self.render(&mut out, state)?;
+                    }
                 }
-            }
-            let (dirty, step) = handle_event(state, event::read()?);
-            if let Some(step) = step {
-                return Ok(step);
-            }
-            if has_pending_updates && state.is_attach_mode() {
-                return Ok(StepEvent::FlushPending);
-            }
-            if dirty {
-                self.render(&mut out, state)?;
             }
         }
     }
@@ -1371,5 +1634,65 @@ mod tests {
         let screen = String::from_utf8(buf).unwrap();
         assert!(screen.contains("No reachable servers"));
         assert!(screen.contains("remote: discovery timed out"));
+    }
+
+    #[test]
+    fn picker_header_shows_active_forward_count() {
+        let (targets, sessions, servers) = sample_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+
+        state.set_active_forwards_count(1);
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 10, false).unwrap();
+        let screen = String::from_utf8(buf).unwrap();
+        assert!(screen.contains("1 forward active"));
+
+        state.set_active_forwards_count(2);
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 10, false).unwrap();
+        let screen = String::from_utf8(buf).unwrap();
+        assert!(screen.contains("2 forwards active"));
+
+        // Also render Mode::Forwards with active forwards and listening ports.
+        let mut view = ForwardsView::new(
+            0,
+            "local".to_owned(),
+            "session:1".to_owned(),
+            "work".to_owned(),
+            Some("block:1".to_owned()),
+        );
+        view.apply_loaded(
+            vec![ForwardEntry {
+                server: Some("local".to_owned()),
+                session_id: "session:1".to_owned(),
+                session_label: "work".to_owned(),
+                block_id: "block:fwd1".to_owned(),
+                state: ForwardState::Active,
+                flavor: "dial".to_owned(),
+                ssh_agent: false,
+                client: Some("host".to_owned()),
+                listen: Some("127.0.0.1:8080".to_owned()),
+                connect: Some("127.0.0.1:3000".to_owned()),
+                connections: 1,
+                owned_locally: true,
+            }],
+            vec![ListeningPort {
+                port: 3000,
+                address: "127.0.0.1".to_owned(),
+                protocol: "tcp".to_owned(),
+                pid: Some(10),
+                process_label: Some("node".to_owned()),
+            }],
+            None,
+        );
+        state.mode = Mode::Forwards(Box::new(view));
+        let mut buf = Vec::new();
+        state.render(&mut buf, 100, 12, false).unwrap();
+        let screen = String::from_utf8(buf).unwrap();
+        assert!(screen.contains("Active Forwards"));
+        assert!(screen.contains("[local]"));
+        assert!(screen.contains("Listening Ports"));
+        assert!(screen.contains("[forwarded]"));
+        assert!(screen.contains("Enter forward"));
     }
 }

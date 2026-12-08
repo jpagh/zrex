@@ -6,8 +6,9 @@ use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use unicode_width::UnicodeWidthChar;
 
 use super::ServerDiscoveryEvent;
+use super::forwards::{ForwardsAction, ForwardsKeyResult, ForwardsView};
 use super::model::{ManageScope, ManageTarget, SessionChoice, Target, TargetKey};
-use super::render::is_quit_key;
+use super::render::{is_ctrl_c, is_detach_key, is_quit_key};
 use crate::config::{DetachKey, PickerLayout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,8 +49,20 @@ pub(super) enum AttachSelection {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Selection {
     Attach(AttachSelection),
-    Rename { target: ManageTarget, label: String },
-    Kill { target: ManageTarget },
+    Rename {
+        target: ManageTarget,
+        label: String,
+    },
+    Kill {
+        target: ManageTarget,
+    },
+    OpenForwards {
+        server_index: usize,
+        session_id: String,
+        session_label: String,
+        block_id: Option<String>,
+    },
+    Forwards(ForwardsAction),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -68,7 +81,7 @@ impl From<Outcome> for StepEvent {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum EditOutcome {
+pub(super) enum EditOutcome {
     Changed,
     Moved,
     Unhandled,
@@ -91,13 +104,13 @@ impl TextInput {
         self.chars.iter().collect()
     }
 
-    fn trimmed_non_empty(&self) -> Option<String> {
+    pub(super) fn trimmed_non_empty(&self) -> Option<String> {
         let text = self.text();
         let trimmed = text.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
-    fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> EditOutcome {
+    pub(super) fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> EditOutcome {
         match (code, modifiers) {
             (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
                 if self.chars.is_empty() {
@@ -220,6 +233,7 @@ pub(super) enum Mode {
         selected: usize,
         first: usize,
     },
+    Forwards(Box<ForwardsView>),
 }
 
 pub(super) struct PickerState {
@@ -242,6 +256,7 @@ pub(super) struct PickerState {
     pub(super) refreshing: bool,
     pub(super) loading: Vec<String>,
     pub(super) loading_is_refresh: bool,
+    pub(super) active_forwards_count: usize,
     detach_key: DetachKey,
 }
 
@@ -272,6 +287,7 @@ impl PickerState {
             refreshing: false,
             loading: Vec::new(),
             loading_is_refresh: false,
+            active_forwards_count: 0,
             detach_key: DetachKey::default(),
         };
         state.recompute_matches();
@@ -315,7 +331,10 @@ impl PickerState {
         self.pending_focus = None;
     }
 
-    #[cfg(test)]
+    pub(super) fn set_active_forwards_count(&mut self, count: usize) {
+        self.active_forwards_count = count;
+    }
+
     pub(super) fn set_feedback(&mut self, feedback: Feedback) {
         self.feedback = Some(feedback);
     }
@@ -570,6 +589,30 @@ impl PickerState {
             .unwrap_or(0)
     }
 
+    fn open_forwards_selection(&self) -> Option<Selection> {
+        if let Some(&(target_index, _)) = self.matches.get(self.attach_selected) {
+            let target = &self.targets[target_index];
+            let session_label = self
+                .sessions
+                .get(target.session_index)
+                .map(|s| s.label.clone())
+                .unwrap_or_else(|| target.session_id.clone());
+            return Some(Selection::OpenForwards {
+                server_index: target.server_index,
+                session_id: target.session_id.clone(),
+                session_label,
+                block_id: Some(target.block_id.clone()),
+            });
+        }
+        let session = self.sessions.first()?;
+        Some(Selection::OpenForwards {
+            server_index: session.server_index,
+            session_id: session.session_id.clone(),
+            session_label: session.label.clone(),
+            block_id: None,
+        })
+    }
+
     fn session_counts(&self, session_index: usize) -> (usize, usize) {
         let mut windows = HashSet::new();
         let mut blocks = 0;
@@ -737,7 +780,21 @@ impl PickerState {
         self.feedback = None;
         self.discovery_warnings.clear();
         self.pending_focus = None;
-        if is_quit_key(code, modifiers, self.detach_key) {
+        if matches!(self.mode, Mode::Forwards(_)) {
+            if is_ctrl_c(code, modifiers) {
+                return Some(Outcome::Cancel);
+            }
+            if is_detach_key(code, modifiers, self.detach_key) {
+                if let Mode::Forwards(view) = &mut self.mode {
+                    if view.custom_input.is_some() {
+                        view.custom_input = None;
+                    } else {
+                        self.mode = Mode::Attach;
+                    }
+                }
+                return None;
+            }
+        } else if is_quit_key(code, modifiers, self.detach_key) {
             return Some(Outcome::Cancel);
         }
         match &mut self.mode {
@@ -807,6 +864,9 @@ impl PickerState {
                         };
                     }
                     None
+                }
+                (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
+                    self.open_forwards_selection().map(Outcome::Selected)
                 }
                 (KeyCode::Up | KeyCode::BackTab, _) if !self.matches.is_empty() => {
                     step_selection(&mut self.attach_selected, self.matches.len(), false);
@@ -1037,6 +1097,16 @@ impl PickerState {
                     None
                 }
                 _ => None,
+            },
+            Mode::Forwards(view) => match view.handle_key(code, modifiers) {
+                ForwardsKeyResult::Handled => None,
+                ForwardsKeyResult::ExitToAttach => {
+                    self.mode = Mode::Attach;
+                    None
+                }
+                ForwardsKeyResult::Action(action) => {
+                    Some(Outcome::Selected(Selection::Forwards(action)))
+                }
             },
         }
     }
@@ -2069,5 +2139,184 @@ mod tests {
             },
         );
         assert_eq!(state.view, AttachView::Agents);
+    }
+
+    #[test]
+    fn ctrl_f_opens_forwards_mode_from_attach() {
+        let (targets, sessions, servers) = sample_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+
+        assert_eq!(
+            state.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            Some(Outcome::Selected(Selection::OpenForwards {
+                server_index: 0,
+                session_id: "session:1".to_owned(),
+                session_label: "work".to_owned(),
+                block_id: Some("block:1".to_owned()),
+            }))
+        );
+
+        // Moving to the second target emits its server/session/block.
+        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
+        assert_eq!(
+            state.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            Some(Outcome::Selected(Selection::OpenForwards {
+                server_index: 1,
+                session_id: "session:2".to_owned(),
+                session_label: "api".to_owned(),
+                block_id: Some("block:2".to_owned()),
+            }))
+        );
+    }
+
+    #[test]
+    fn forwards_mode_keybindings() {
+        use crate::forward::tunnel::{ForwardEntry, ForwardState};
+        use crate::session::ListeningPort;
+
+        let (targets, sessions, servers) = sample_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+
+        let mut view = ForwardsView::new(
+            0,
+            "local".to_owned(),
+            "session:1".to_owned(),
+            "work".to_owned(),
+            Some("block:1".to_owned()),
+        );
+        let fwd = ForwardEntry {
+            server: Some("local".to_owned()),
+            session_id: "session:1".to_owned(),
+            session_label: "work".to_owned(),
+            block_id: "block:fwd1".to_owned(),
+            state: ForwardState::Active,
+            flavor: "dial".to_owned(),
+            ssh_agent: false,
+            client: Some("laptop".to_owned()),
+            listen: Some("127.0.0.1:8080".to_owned()),
+            connect: Some("127.0.0.1:3000".to_owned()),
+            connections: 1,
+            owned_locally: true,
+        };
+        let port = ListeningPort {
+            port: 5173,
+            address: "127.0.0.1".to_owned(),
+            protocol: "tcp".to_owned(),
+            pid: Some(42),
+            process_label: Some("vite".to_owned()),
+        };
+        view.apply_loaded(vec![fwd], vec![port.clone()], None);
+        state.mode = Mode::Forwards(Box::new(view));
+
+        // Row 0 is the active dial forward: 'o' emits OpenForward, 'd' and Ctrl-K emit CloseForward.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('o'), KeyModifiers::NONE),
+            Some(Outcome::Selected(Selection::Forwards(
+                ForwardsAction::OpenForward {
+                    listen_addr: "127.0.0.1:8080".to_owned(),
+                }
+            )))
+        );
+        assert_eq!(
+            state.handle_key(KeyCode::Char('d'), KeyModifiers::NONE),
+            Some(Outcome::Selected(Selection::Forwards(
+                ForwardsAction::CloseForward {
+                    session_id: "session:1".to_owned(),
+                    block_id: "block:fwd1".to_owned(),
+                }
+            )))
+        );
+        assert_eq!(
+            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            Some(Outcome::Selected(Selection::Forwards(
+                ForwardsAction::CloseForward {
+                    session_id: "session:1".to_owned(),
+                    block_id: "block:fwd1".to_owned(),
+                }
+            )))
+        );
+
+        // Move down to row 1 (detected listening port): Enter forwards, 'o' forwards & opens browser.
+        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
+        assert_eq!(
+            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Some(Outcome::Selected(Selection::Forwards(
+                ForwardsAction::ForwardPort {
+                    port: port.clone(),
+                    open_browser: false,
+                }
+            )))
+        );
+        assert_eq!(
+            state.handle_key(KeyCode::Char('o'), KeyModifiers::NONE),
+            Some(Outcome::Selected(Selection::Forwards(
+                ForwardsAction::ForwardPort {
+                    port,
+                    open_browser: true,
+                }
+            )))
+        );
+
+        // 'a' toggles ssh-agent, 'r' refreshes.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('a'), KeyModifiers::NONE),
+            Some(Outcome::Selected(Selection::Forwards(
+                ForwardsAction::ToggleSshAgent
+            )))
+        );
+        assert_eq!(
+            state.handle_key(KeyCode::Char('r'), KeyModifiers::NONE),
+            Some(Outcome::Selected(Selection::Forwards(
+                ForwardsAction::Refresh
+            )))
+        );
+
+        // 'n' opens custom input; Esc cancels it without leaving Mode::Forwards.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('n'), KeyModifiers::NONE),
+            None
+        );
+        type_text(&mut state, "9000:localhost:4000");
+        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert!(matches!(state.mode, Mode::Forwards(_)));
+
+        // Ctrl-N also opens custom input; typing + Enter emits StartCustom.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            None
+        );
+        type_text(&mut state, "8080:localhost:3000");
+        assert_eq!(
+            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Some(Outcome::Selected(Selection::Forwards(
+                ForwardsAction::StartCustom {
+                    raw_spec: "8080:localhost:3000".to_owned(),
+                }
+            )))
+        );
+
+        // Ctrl-C still cancels the picker immediately.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Some(Outcome::Cancel)
+        );
+
+        // Detach key (Ctrl-\) inside custom input cancels input without leaving Mode::Forwards.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('n'), KeyModifiers::NONE),
+            None
+        );
+        assert_eq!(
+            state.handle_key(KeyCode::Char('\\'), KeyModifiers::CONTROL),
+            None
+        );
+        assert!(matches!(state.mode, Mode::Forwards(_)));
+
+        // Detach key (Ctrl-\) in Mode::Forwards returns to Mode::Attach instead of quitting.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('\\'), KeyModifiers::CONTROL),
+            None
+        );
+        assert!(matches!(state.mode, Mode::Attach));
     }
 }

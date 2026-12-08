@@ -1,10 +1,14 @@
+use std::collections::HashMap;
+
 use anyhow::{Result, anyhow, bail};
+use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
 use crate::rex::BlockRef;
 use crate::rex::control::Control;
+use crate::rex::proto::ApiError;
 use crate::text::{clean_one_line, clean_truncated, percent_decode, shorten_home};
 
 pub type PendingCall = oneshot::Receiver<Result<Value>>;
@@ -384,6 +388,438 @@ pub async fn close_block(ctrl: &mut Control, block: BlockRef<'_>) -> Result<()> 
     )
     .await?;
     Ok(())
+}
+
+const MAX_TERMINAL_BLOB_BYTES: usize = 16 * 1024 * 1024;
+const TERMINAL_BLOB_CHUNK_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockRecord {
+    pub block_id: String,
+    pub label: String,
+    pub creator_name: Option<String>,
+    pub flavor: Option<String>,
+    pub placement: String,
+    pub window_id: Option<String>,
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientRecord {
+    pub client_id: String,
+    pub label: Option<String>,
+    pub connection_state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelInfo {
+    pub flavor: String,
+    pub target: Option<String>,
+    pub address: Option<String>,
+    pub requested_path: Option<String>,
+    pub ssh_agent: bool,
+    pub client_address: Option<String>,
+    pub client_target: Option<String>,
+    pub last_owner: Option<String>,
+    pub connections: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListeningPort {
+    pub port: u16,
+    pub address: String,
+    pub protocol: String,
+    pub pid: Option<u64>,
+    pub process_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalPorts {
+    pub status: String,
+    pub ports: Vec<ListeningPort>,
+}
+
+pub async fn list_blocks(ctrl: &mut Control, session_id: &str) -> Result<Vec<BlockRecord>> {
+    let reply = ctrl
+        .call("session.list_blocks", json!({"session_id": session_id}))
+        .await?;
+    Ok(parse_block_records(&reply))
+}
+
+pub async fn list_clients(ctrl: &mut Control, session_id: &str) -> Result<Vec<ClientRecord>> {
+    let reply = ctrl
+        .call("session.list_clients", json!({"session_id": session_id}))
+        .await?;
+    Ok(parse_client_records(&reply))
+}
+
+/// Creates a detached block. Requires prior `session::attach` (or `session.bootstrap`).
+pub async fn new_block(
+    ctrl: &mut Control,
+    session_id: &str,
+    flavor: &str,
+    options: Value,
+    label: Option<&str>,
+) -> Result<String> {
+    let mut payload = json!({
+        "session_id": session_id,
+        "flavor": flavor,
+        "options": options,
+    });
+    if let Some(label) = label {
+        payload["label"] = json!(label);
+    }
+    let reply = ctrl.call("session.new_block", payload).await?;
+    reply
+        .get("block_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("session.new_block returned no block_id"))
+}
+
+/// Claims or updates ownership of a block. Requires prior `session::attach` (or `session.bootstrap`).
+pub async fn own_block(
+    ctrl: &mut Control,
+    block: BlockRef<'_>,
+    mode: &str,
+) -> Result<Option<String>> {
+    let reply = ctrl
+        .call(
+            "session.own_block",
+            json!({
+                "session_id": block.session_id,
+                "block_ids": [block.block_id],
+                "mode": mode,
+            }),
+        )
+        .await?;
+    Ok(parse_own_block_owner(&reply, block.block_id))
+}
+
+pub async fn tunnel_info(ctrl: &mut Control, block: BlockRef<'_>) -> Result<TunnelInfo> {
+    let reply = ctrl
+        .call(
+            "com.superlogical.tunnel.info",
+            json!({
+                "session_id": block.session_id,
+                "block_id": block.block_id,
+                "args": {},
+            }),
+        )
+        .await?;
+    parse_tunnel_info(&reply)
+}
+
+pub async fn terminal_ports(ctrl: &mut Control, block: BlockRef<'_>) -> Result<TerminalPorts> {
+    let reply = match ctrl
+        .call(
+            "com.superlogical.terminal.ports",
+            json!({
+                "session_id": block.session_id,
+                "block_id": block.block_id,
+                "args": {},
+            }),
+        )
+        .await
+    {
+        Ok(reply) => reply,
+        Err(err)
+            if err
+                .downcast_ref::<ApiError>()
+                .is_some_and(ApiError::is_method_not_found) =>
+        {
+            return Ok(TerminalPorts {
+                status: "unsupported".to_owned(),
+                ports: Vec::new(),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
+    let full = if reply
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && let Some(blob_id) = opt_str(&reply, "id")
+    {
+        let raw = read_terminal_blob(ctrl, block, &blob_id).await?;
+        serde_json::from_slice(&raw).map_err(|err| {
+            anyhow!("invalid JSON from com.superlogical.terminal.blob_read: {err}")
+        })?
+    } else {
+        reply
+    };
+
+    Ok(parse_terminal_ports(&full))
+}
+
+pub async fn resolve_session(
+    ctrl: &mut Control,
+    explicit: Option<&str>,
+    env_session: Option<&str>,
+) -> Result<(String, String)> {
+    let sessions = list(ctrl).await?;
+    resolve_session_from(&sessions, explicit, env_session)
+}
+
+fn opt_str(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_block_records(reply: &Value) -> Vec<BlockRecord> {
+    let Some(blocks) = reply.get("blocks").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter_map(|block| {
+            let block_id = block.get("block_id").and_then(Value::as_str)?.to_owned();
+            Some(BlockRecord {
+                block_id,
+                label: block
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                creator_name: opt_str(block, "creator_name"),
+                flavor: opt_str(block, "flavor"),
+                placement: block
+                    .get("placement")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                window_id: opt_str(block, "window_id"),
+                owner: opt_str(block, "owner"),
+            })
+        })
+        .collect()
+}
+
+fn parse_client_records(reply: &Value) -> Vec<ClientRecord> {
+    let Some(clients) = reply.get("clients").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    clients
+        .iter()
+        .filter_map(|client| {
+            let client_id = client.get("client_id").and_then(Value::as_str)?.to_owned();
+            let label = client.get("info").and_then(|info| opt_str(info, "label"));
+            let connection_state = client
+                .get("connection_state")
+                .and_then(Value::as_str)
+                .filter(|state| !state.is_empty())
+                .unwrap_or("connected")
+                .to_owned();
+            Some(ClientRecord {
+                client_id,
+                label,
+                connection_state,
+            })
+        })
+        .collect()
+}
+
+fn parse_own_block_owner(reply: &Value, block_id: &str) -> Option<String> {
+    if let Some(owner) = opt_str(reply, "owner") {
+        return Some(owner);
+    }
+    if let Some(owner) = reply
+        .get("owners")
+        .and_then(|owners| owners.get(block_id))
+        .and_then(Value::as_str)
+        .filter(|owner| !owner.is_empty())
+    {
+        return Some(owner.to_owned());
+    }
+    reply
+        .get("blocks")
+        .and_then(Value::as_array)
+        .and_then(|blocks| {
+            blocks
+                .iter()
+                .find(|entry| entry.get("block_id").and_then(Value::as_str) == Some(block_id))
+        })
+        .and_then(|entry| opt_str(entry, "owner"))
+}
+
+fn parse_tunnel_info(reply: &Value) -> Result<TunnelInfo> {
+    let flavor = reply
+        .get("flavor")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("com.superlogical.tunnel.info returned no flavor"))?
+        .to_owned();
+    Ok(TunnelInfo {
+        flavor,
+        target: opt_str(reply, "target"),
+        address: opt_str(reply, "address"),
+        requested_path: opt_str(reply, "requested_path"),
+        ssh_agent: reply
+            .get("ssh_agent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        client_address: opt_str(reply, "client_address"),
+        client_target: opt_str(reply, "client_target"),
+        last_owner: opt_str(reply, "last_owner"),
+        connections: reply
+            .get("connections")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    })
+}
+
+fn parse_terminal_ports(reply: &Value) -> TerminalPorts {
+    let status = reply
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("ok")
+        .to_owned();
+
+    let mut process_labels = HashMap::new();
+    if let Some(processes) = reply.get("processes").and_then(Value::as_array) {
+        for process in processes {
+            if let Some(pid) = process.get("pid").and_then(Value::as_u64)
+                && let Some(label) = label_for_process(process)
+            {
+                process_labels.insert(pid, label);
+            }
+        }
+    }
+
+    let ports = reply
+        .get("ports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let protocol = entry.get("protocol").and_then(Value::as_str)?;
+            if protocol != "tcp" {
+                return None;
+            }
+            let port = entry
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|value| u16::try_from(value).ok())?;
+            let address = entry
+                .get("address")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let pid = entry.get("pid").and_then(Value::as_u64);
+            let process_label = pid.and_then(|id| process_labels.get(&id).cloned());
+            Some(ListeningPort {
+                port,
+                address,
+                protocol: protocol.to_owned(),
+                pid,
+                process_label,
+            })
+        })
+        .collect();
+
+    TerminalPorts { status, ports }
+}
+
+async fn read_terminal_blob(
+    ctrl: &mut Control,
+    block: BlockRef<'_>,
+    blob_id: &str,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut offset: u64 = 0;
+
+    loop {
+        let reply = ctrl
+            .call(
+                "com.superlogical.terminal.blob_read",
+                json!({
+                    "session_id": block.session_id,
+                    "block_id": block.block_id,
+                    "args": {
+                        "id": blob_id,
+                        "offset": offset,
+                        "max_bytes": TERMINAL_BLOB_CHUNK_BYTES,
+                    },
+                }),
+            )
+            .await?;
+
+        let chunk = decode_blob_chunk(&reply)?;
+        if bytes.len().saturating_add(chunk.len()) > MAX_TERMINAL_BLOB_BYTES {
+            bail!("com.superlogical.terminal.blob_read exceeded 16 MiB limit");
+        }
+        bytes.extend_from_slice(&chunk);
+
+        let eof = reply.get("eof").and_then(Value::as_bool).unwrap_or(false);
+        if eof || chunk.is_empty() {
+            break;
+        }
+        offset = reply
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| offset.saturating_add(chunk.len() as u64));
+    }
+
+    Ok(bytes)
+}
+
+fn decode_blob_chunk(reply: &Value) -> Result<Vec<u8>> {
+    let is_base64 = reply
+        .get("encoding")
+        .and_then(Value::as_str)
+        .is_some_and(|enc| enc.eq_ignore_ascii_case("base64"));
+    if let Some(encoded) = reply.get("data_base64").and_then(Value::as_str) {
+        return base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|err| anyhow!("invalid base64 in terminal blob_read: {err}"));
+    }
+    let Some(data) = reply.get("data").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+    if is_base64 {
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|err| anyhow!("invalid base64 in terminal blob_read: {err}"))
+    } else {
+        Ok(data.as_bytes().to_vec())
+    }
+}
+
+fn resolve_session_from(
+    sessions: &[Value],
+    explicit: Option<&str>,
+    env_session: Option<&str>,
+) -> Result<(String, String)> {
+    if sessions.is_empty() {
+        bail!("no sessions on server");
+    }
+    let selector = explicit
+        .filter(|value| !value.is_empty())
+        .or_else(|| env_session.filter(|value| !value.is_empty()));
+    if let Some(target) = selector {
+        if let Some(session) = select_session(sessions, Some(target)) {
+            return Ok((id_of(session), label_of(session).to_owned()));
+        }
+        let known = format_session_candidates(sessions);
+        bail!("no session matches {target}. The server has:\n{known}");
+    }
+    if sessions.len() == 1 {
+        let session = &sessions[0];
+        return Ok((id_of(session), label_of(session).to_owned()));
+    }
+    let known = format_session_candidates(sessions);
+    bail!("multiple sessions exist; select one with -s/--session or REX_SESSION:\n{known}")
+}
+
+fn format_session_candidates(sessions: &[Value]) -> String {
+    sessions
+        .iter()
+        .map(|session| format!("  {} ({})", label_of(session), id_of(session)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub async fn ensure_window(
@@ -1300,5 +1736,450 @@ mod tests {
             "foreground": {"pid": 200, "argv0": "-zsh", "name": "zsh"},
             "child": {"pid": 100, "name": "login"}
         })));
+    }
+
+    #[test]
+    fn parses_block_records_client_records_and_tunnel_info() {
+        let blocks = parse_block_records(&json!({
+            "blocks": [
+                {
+                    "block_id": "block:tun1",
+                    "label": "fwd -L 8080:localhost:3000",
+                    "creator_name": "com.superlogical.tunnel",
+                    "flavor": "com.superlogical.tunnel.dial",
+                    "placement": "detached",
+                    "owner": "client:1"
+                },
+                {
+                    "block_id": "block:term1",
+                    "label": "shell",
+                    "placement": "window",
+                    "window_id": "window:1"
+                }
+            ]
+        }));
+        assert_eq!(
+            blocks,
+            vec![
+                BlockRecord {
+                    block_id: "block:tun1".to_owned(),
+                    label: "fwd -L 8080:localhost:3000".to_owned(),
+                    creator_name: Some("com.superlogical.tunnel".to_owned()),
+                    flavor: Some("com.superlogical.tunnel.dial".to_owned()),
+                    placement: "detached".to_owned(),
+                    window_id: None,
+                    owner: Some("client:1".to_owned()),
+                },
+                BlockRecord {
+                    block_id: "block:term1".to_owned(),
+                    label: "shell".to_owned(),
+                    creator_name: None,
+                    flavor: None,
+                    placement: "window".to_owned(),
+                    window_id: Some("window:1".to_owned()),
+                    owner: None,
+                },
+            ]
+        );
+
+        let clients = parse_client_records(&json!({
+            "clients": [
+                {
+                    "client_id": "client:1",
+                    "info": {"kind": "cli", "label": "workstation"}
+                },
+                {
+                    "client_id": "client:2",
+                    "info": {"kind": "cli", "label": "laptop"},
+                    "connection_state": "lost"
+                }
+            ]
+        }));
+        assert_eq!(
+            clients,
+            vec![
+                ClientRecord {
+                    client_id: "client:1".to_owned(),
+                    label: Some("workstation".to_owned()),
+                    connection_state: "connected".to_owned(),
+                },
+                ClientRecord {
+                    client_id: "client:2".to_owned(),
+                    label: Some("laptop".to_owned()),
+                    connection_state: "lost".to_owned(),
+                },
+            ]
+        );
+
+        let dial = parse_tunnel_info(&json!({
+            "flavor": "dial",
+            "target": "localhost:3000",
+            "client_address": "127.0.0.1:8080",
+            "last_owner": "client:1",
+            "connections": 3
+        }))
+        .unwrap();
+        assert_eq!(
+            dial,
+            TunnelInfo {
+                flavor: "dial".to_owned(),
+                target: Some("localhost:3000".to_owned()),
+                address: None,
+                requested_path: None,
+                ssh_agent: false,
+                client_address: Some("127.0.0.1:8080".to_owned()),
+                client_target: None,
+                last_owner: Some("client:1".to_owned()),
+                connections: 3,
+            }
+        );
+
+        let listen = parse_tunnel_info(&json!({
+            "flavor": "listen",
+            "address": "/run/user/1000/rex-agent.sock",
+            "requested_path": "~/agent.sock",
+            "ssh_agent": true,
+            "client_target": "/tmp/ssh.sock",
+            "connections": 1
+        }))
+        .unwrap();
+        assert_eq!(
+            listen,
+            TunnelInfo {
+                flavor: "listen".to_owned(),
+                target: None,
+                address: Some("/run/user/1000/rex-agent.sock".to_owned()),
+                requested_path: Some("~/agent.sock".to_owned()),
+                ssh_agent: true,
+                client_address: None,
+                client_target: Some("/tmp/ssh.sock".to_owned()),
+                last_owner: None,
+                connections: 1,
+            }
+        );
+        assert!(parse_tunnel_info(&json!({"connections": 0})).is_err());
+
+        assert_eq!(
+            parse_own_block_owner(&json!({"owner": "client:9"}), "block:1").as_deref(),
+            Some("client:9")
+        );
+        assert_eq!(
+            parse_own_block_owner(&json!({"owners": {"block:1": "client:8"}}), "block:1")
+                .as_deref(),
+            Some("client:8")
+        );
+        assert_eq!(
+            parse_own_block_owner(
+                &json!({"blocks": [{"block_id": "block:1", "owner": "client:7"}]}),
+                "block:1"
+            )
+            .as_deref(),
+            Some("client:7")
+        );
+        assert_eq!(
+            parse_own_block_owner(&json!({"revision": 4}), "block:1"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_terminal_ports_and_process_labels() {
+        let parsed = parse_terminal_ports(&json!({
+            "status": "ok",
+            "ports": [
+                {"port": 3000, "address": "127.0.0.1", "protocol": "tcp", "pid": 10},
+                {"port": 5173, "address": "::1", "protocol": "tcp", "pid": 20},
+                {"port": 8080, "address": "0.0.0.0", "protocol": "tcp", "pid": 30},
+                {"port": 9000, "address": "127.0.0.1", "protocol": "tcp", "pid": 99},
+                {"port": 5353, "address": "0.0.0.0", "protocol": "udp", "pid": 10}
+            ],
+            "processes": [
+                {"pid": 10, "script": "/app/server.js", "argv0": "node", "name": "node"},
+                {"pid": 20, "script": "", "argv0": "/usr/bin/vite", "name": "node"},
+                {"pid": 30, "name": "python3"}
+            ]
+        }));
+        assert_eq!(parsed.status, "ok");
+        assert_eq!(
+            parsed.ports,
+            vec![
+                ListeningPort {
+                    port: 3000,
+                    address: "127.0.0.1".to_owned(),
+                    protocol: "tcp".to_owned(),
+                    pid: Some(10),
+                    process_label: Some("server.js".to_owned()),
+                },
+                ListeningPort {
+                    port: 5173,
+                    address: "::1".to_owned(),
+                    protocol: "tcp".to_owned(),
+                    pid: Some(20),
+                    process_label: Some("vite".to_owned()),
+                },
+                ListeningPort {
+                    port: 8080,
+                    address: "0.0.0.0".to_owned(),
+                    protocol: "tcp".to_owned(),
+                    pid: Some(30),
+                    process_label: Some("python3".to_owned()),
+                },
+                ListeningPort {
+                    port: 9000,
+                    address: "127.0.0.1".to_owned(),
+                    protocol: "tcp".to_owned(),
+                    pid: Some(99),
+                    process_label: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_session_handles_single_multiple_and_explicit() {
+        let empty: Vec<Value> = Vec::new();
+        assert!(
+            resolve_session_from(&empty, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("no sessions on server")
+        );
+
+        let single = vec![session("session:1111", "work")];
+        assert_eq!(
+            resolve_session_from(&single, None, None).unwrap(),
+            ("session:1111".to_owned(), "work".to_owned())
+        );
+
+        let multiple = vec![
+            session("session:1111", "work"),
+            session("session:2222", "staging"),
+        ];
+        let ambiguous = resolve_session_from(&multiple, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(ambiguous.contains("work"));
+        assert!(ambiguous.contains("staging"));
+
+        assert_eq!(
+            resolve_session_from(&multiple, Some("staging"), Some("work")).unwrap(),
+            ("session:2222".to_owned(), "staging".to_owned())
+        );
+        assert_eq!(
+            resolve_session_from(&multiple, None, Some("work")).unwrap(),
+            ("session:1111".to_owned(), "work".to_owned())
+        );
+        assert!(resolve_session_from(&multiple, Some("missing"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn tunnel_and_terminal_port_rpcs_handle_blob_read_and_method_not_found() {
+        let (listener, server) = bind_tcp().await;
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_ws(stream).await;
+            handshake_control(&mut ws, None).await.unwrap();
+
+            let full_ports_json = json!({
+                "status": "ok",
+                "ports": [
+                    {"port": 4000, "address": "127.0.0.1", "protocol": "tcp", "pid": 42},
+                    {"port": 53, "address": "127.0.0.1", "protocol": "udp", "pid": 42}
+                ],
+                "processes": [
+                    {"pid": 42, "script": "/srv/api.py", "name": "python3"}
+                ]
+            })
+            .to_string();
+            let split = full_ports_json.len() / 2;
+
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_str().unwrap();
+                let method = req["method"].as_str().unwrap();
+
+                let response = match method {
+                    "session.list_blocks" => json!({
+                        "type": "response",
+                        "id": id,
+                        "seq": 0,
+                        "payload": {
+                            "blocks": [{
+                                "block_id": "block:tun1",
+                                "label": "fwd -L 8080:localhost:3000",
+                                "creator_name": "com.superlogical.tunnel",
+                                "flavor": "com.superlogical.tunnel.dial",
+                                "placement": "detached",
+                                "owner": "client:test"
+                            }]
+                        }
+                    }),
+                    "session.list_clients" => json!({
+                        "type": "response",
+                        "id": id,
+                        "seq": 0,
+                        "payload": {
+                            "clients": [{
+                                "client_id": "client:test",
+                                "info": {"label": "devbox"}
+                            }]
+                        }
+                    }),
+                    "session.new_block" => {
+                        assert_eq!(req["payload"]["session_id"], "session:1");
+                        assert_eq!(req["payload"]["flavor"], "com.superlogical.tunnel.dial");
+                        assert_eq!(req["payload"]["label"], "fwd -L 8080:localhost:3000");
+                        json!({
+                            "type": "response",
+                            "id": id,
+                            "seq": 0,
+                            "payload": {"block_id": "block:new1", "revision": 2}
+                        })
+                    }
+                    "session.own_block" => {
+                        assert_eq!(req["payload"]["session_id"], "session:1");
+                        assert_eq!(req["payload"]["block_ids"], json!(["block:tun1"]));
+                        assert_eq!(req["payload"]["mode"], "take");
+                        json!({
+                            "type": "response",
+                            "id": id,
+                            "seq": 0,
+                            "payload": {"owner": "client:test"}
+                        })
+                    }
+                    "com.superlogical.tunnel.info" => {
+                        assert_eq!(req["payload"]["args"], json!({}));
+                        json!({
+                            "type": "response",
+                            "id": id,
+                            "seq": 0,
+                            "payload": {
+                                "flavor": "dial",
+                                "target": "localhost:3000",
+                                "connections": 2
+                            }
+                        })
+                    }
+                    "com.superlogical.terminal.ports" => {
+                        let block_id = req["payload"]["block_id"].as_str().unwrap();
+                        if block_id == "block:unsupported" {
+                            json!({
+                                "type": "response",
+                                "id": id,
+                                "seq": 0,
+                                "error": {
+                                    "code": "method_not_found",
+                                    "message": "unknown method",
+                                    "status": 404
+                                }
+                            })
+                        } else {
+                            json!({
+                                "type": "response",
+                                "id": id,
+                                "seq": 0,
+                                "payload": {
+                                    "status": "ok",
+                                    "truncated": true,
+                                    "id": "blob:ports1"
+                                }
+                            })
+                        }
+                    }
+                    "com.superlogical.terminal.blob_read" => {
+                        assert_eq!(req["payload"]["args"]["id"], "blob:ports1");
+                        let offset = req["payload"]["args"]["offset"].as_u64().unwrap() as usize;
+                        if offset == 0 {
+                            json!({
+                                "type": "response",
+                                "id": id,
+                                "seq": 0,
+                                "payload": {
+                                    "data": &full_ports_json[..split],
+                                    "eof": false
+                                }
+                            })
+                        } else {
+                            json!({
+                                "type": "response",
+                                "id": id,
+                                "seq": 0,
+                                "payload": {
+                                    "data": &full_ports_json[offset..],
+                                    "eof": true
+                                }
+                            })
+                        }
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+
+                ws.send(Message::text(response.to_string())).await.unwrap();
+            }
+        });
+
+        let (mut ctrl, _events) = Control::connect(&server, None).await.unwrap();
+
+        let blocks = list_blocks(&mut ctrl, "session:1").await.unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].block_id, "block:tun1");
+
+        let clients = list_clients(&mut ctrl, "session:1").await.unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].connection_state, "connected");
+        assert_eq!(clients[0].label.as_deref(), Some("devbox"));
+
+        let created = new_block(
+            &mut ctrl,
+            "session:1",
+            "com.superlogical.tunnel.dial",
+            json!({"host": "localhost", "port": 3000}),
+            Some("fwd -L 8080:localhost:3000"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created, "block:new1");
+
+        let owner = own_block(&mut ctrl, BlockRef::new("session:1", "block:tun1"), "take")
+            .await
+            .unwrap();
+        assert_eq!(owner.as_deref(), Some("client:test"));
+
+        let info = tunnel_info(&mut ctrl, BlockRef::new("session:1", "block:tun1"))
+            .await
+            .unwrap();
+        assert_eq!(info.flavor, "dial");
+        assert_eq!(info.target.as_deref(), Some("localhost:3000"));
+        assert_eq!(info.connections, 2);
+
+        let unsupported =
+            terminal_ports(&mut ctrl, BlockRef::new("session:1", "block:unsupported"))
+                .await
+                .unwrap();
+        assert_eq!(
+            unsupported,
+            TerminalPorts {
+                status: "unsupported".to_owned(),
+                ports: Vec::new(),
+            }
+        );
+
+        let truncated = terminal_ports(&mut ctrl, BlockRef::new("session:1", "block:term1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            truncated,
+            TerminalPorts {
+                status: "ok".to_owned(),
+                ports: vec![ListeningPort {
+                    port: 4000,
+                    address: "127.0.0.1".to_owned(),
+                    protocol: "tcp".to_owned(),
+                    pid: Some(42),
+                    process_label: Some("api.py".to_owned()),
+                }],
+            }
+        );
     }
 }

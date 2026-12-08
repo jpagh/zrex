@@ -47,7 +47,7 @@ pub struct Data {
 
 impl Data {
     pub async fn open(server: &ServerAddress, ticket: &str) -> Result<Self> {
-        Self::connect(server, encode_hello(ticket)?).await
+        Self::connect(server, hello_frame(ticket)?).await
     }
 
     pub async fn resume(server: &ServerAddress, token: [u8; 16], received: u64) -> Result<Self> {
@@ -72,7 +72,7 @@ impl Data {
             Message::Binary(bytes) => bytes,
             other => bail!("the server sent {other:?} during the data handshake"),
         };
-        let (nonce, token) = decode_handshake(&bytes)?;
+        let (token, nonce) = parse_welcome(&bytes)?;
 
         let (chunks_tx, chunks_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -141,7 +141,7 @@ impl Data {
     }
 }
 
-fn encode_hello(ticket: &str) -> Result<Vec<u8>> {
+pub(crate) fn hello_frame(ticket: &str) -> Result<Vec<u8>> {
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(ticket)?;
     if raw.len() != 16 {
         bail!("the data ticket is {} bytes, not 16", raw.len());
@@ -160,7 +160,7 @@ fn encode_resume(token: [u8; 16], received: u64) -> Vec<u8> {
     message
 }
 
-fn decode_handshake(bytes: &[u8]) -> Result<(u64, [u8; 16])> {
+pub(crate) fn parse_welcome(bytes: &[u8]) -> Result<([u8; 16], u64)> {
     match bytes.first().copied() {
         Some(WELCOME) if bytes.len() >= 32 => {
             let mut token = [0u8; 16];
@@ -168,7 +168,7 @@ fn decode_handshake(bytes: &[u8]) -> Result<(u64, [u8; 16])> {
             // 0x81, the token, three zero bytes, the expiry in ms, then
             // the channel nonce.
             let nonce = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-            Ok((nonce, token))
+            Ok((token, nonce))
         }
         Some(REJECT) => {
             let reason = bytes.get(1).copied().unwrap_or(0);

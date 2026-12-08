@@ -6,6 +6,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+pub mod bytes;
 pub mod control;
 pub mod data;
 pub mod proto;
@@ -42,6 +43,74 @@ impl<'a> BlockRef<'a> {
             block_id,
         }
     }
+}
+
+pub fn random_conn_ref() -> String {
+    let bytes = random_bytes_16();
+    let mut out = String::with_capacity(5 + 26);
+    out.push_str("conn:");
+    encode_base32_upper(&bytes, &mut out);
+    out
+}
+
+fn encode_base32_upper(bytes: &[u8], out: &mut String) {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut acc: u16 = 0;
+    let mut bits: u8 = 0;
+    for &byte in bytes {
+        acc = (acc << 8) | u16::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((acc >> bits) & 0x1f) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    if bits > 0 {
+        let idx = ((acc << (5 - bits)) & 0x1f) as usize;
+        out.push(ALPHABET[idx] as char);
+    }
+}
+
+fn random_bytes_16() -> [u8; 16] {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 16];
+            if file.read_exact(&mut buf).is_ok() {
+                return buf;
+            }
+        }
+    }
+
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::SystemTime;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    h1.write_u128(nanos);
+    h1.write_u32(pid);
+    let a = h1.finish();
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(a);
+    h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let b = h2.finish();
+
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&a.to_le_bytes());
+    buf[8..].copy_from_slice(&b.to_le_bytes());
+    buf
 }
 
 pub(super) fn format_timeout(timeout: Duration) -> String {

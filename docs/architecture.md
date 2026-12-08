@@ -7,7 +7,7 @@
 | File | Role |
 | --- | --- |
 | `src/main.rs` | Entrypoint, top-level command dispatch, and `kill` command |
-| `src/cli.rs` | CLI argument parsing (`ls`, `p`/`pick`, `a`/`attach`, `kill`, `completion`, `__complete`) and `USAGE` text |
+| `src/cli.rs` | CLI argument parsing (`ls`, `p`/`pick`, `a`/`attach`, `forward`/`fwd`, `kill`, `completion`, `__complete`) and `USAGE` text |
 | `src/list.rs` | Single- and multi-server session/window/split listing (`zrex ls`) with terminal titles |
 | `src/completion.rs` | Shell completion installer (`bash`, `zsh`, `fish`) and dynamic `__complete` candidate generator |
 | `src/config.rs` | Saved-server config (`config.toml`), detach key and picker layout resolution, and server alias resolution shared across CLI commands, `zrex ls`, and the picker |
@@ -20,6 +20,12 @@
 | `src/picker/state.rs` | Picker state machine (`PickerState`), text input editing, fuzzy matching, and manage choice construction |
 | `src/picker/tree.rs` | Tree-layout line builders (`Target`, `Session`, `Manage`) and viewport scrolling |
 | `src/picker/render.rs` | Alternate-screen ANSI rendering, raw-mode guard (`RawModeGuard`), queued quit-key check, and incremental async discovery stepping (`Screen::step_until`) |
+| `src/picker/forwards.rs` | Interactive `Ctrl-F` forwards view model (`ForwardsView`), key/action handling (`ForwardsAction`), and live forward/listening-port fetching |
+| `src/forward/mod.rs` | `zrex forward` (`fwd`) subcommand dispatch (`new`, `open`, `share`, `ssh-agent`, `ls`, `close`), multi-server listing, and table/JSON/quiet formatting |
+| `src/forward/spec.rs` | SSH-style `-L`/`-R` TCP and Unix socket spec parsing, `open`/`share` target parsing, and URL host/port rewriting |
+| `src/forward/tunnel.rs` | `com.superlogical.tunnel` block lifecycle, `ForwardManager`, TCP/Unix listener and dialer loops, reconnect backoff, and `list_server_forwards` |
+| `src/forward/store.rs` | `$XDG_STATE_HOME/zrex/forwards.json` persistence and single-instance `forwards.lock` file locking for `zrex pick` |
+| `src/forward/browser.rs` | Cross-platform local browser launcher (`$BROWSER`, `open`/`xdg-open`) for `zrex forward open` and picker `o` |
 | `src/app/mod.rs` | Attach lifecycle: interruptible pre-attach connect, bootstrap, block ownership, sizing, VT stream priming, live pass-through loop, events, and detach-interruptible reconnection |
 | `src/app/replies.rs` | Host terminal theme representation, query batching, escape-sequence reply parser (`Replies`), and DA1 detection |
 | `src/app/keys.rs` | Detach-key and Alt-passthrough sequence parsing (legacy, Kitty CSI-u, xterm `modifyOtherKeys`) |
@@ -33,7 +39,8 @@
 | `src/rex/transport/ssh.rs` | `ssh://[USER@]HOST[:PORT][/SOCKET]` parsing, remote Rex socket discovery, managed OpenSSH tunnel pool, and exit cleanup |
 | `src/rex/proto.rs` | Control connection JSON messages, `ApiError` classification, responses, and event envelope unwrapping |
 | `src/rex/control.rs` | Multiplexed `/api/control` client with background reader/writer tasks and bounded RPC timeouts |
-| `src/rex/data.rs` | `/api/data` stream client, binary handshake (`HELLO`/`WELCOME`), and `RESUME` support |
+| `src/rex/data.rs` | `/api/data` terminal stream client (`rex.data.terminal.v1`), binary handshake (`HELLO`/`WELCOME`), and `RESUME` support |
+| `src/rex/bytes.rs` | `/api/data` raw byte-stream client (`rex.data.bytes.v1`), binary handshake, and bidirectional `relay_io` for tunnel connections |
 | `src/rex/stream.rs` | `GHOSTSNP` snapshot framing, in-band Rex APC message extraction, server-answered DSR query suppression, and `zrex:` OSC 0/2 window-title prefixing |
 
 ## Protocol Overview
@@ -49,10 +56,11 @@ A client uses two WebSockets, over TCP/TLS, a Unix socket, or an SSH-forwarded U
 
 1. **Control (`/api/control`, subprotocol `rex.control.v1`)**:
    Carries JSON messages (`hello`, `welcome`, `request`, `response`, and `event`). All RPC method calls and server/session events travel over this connection.
-2. **Data (`/api/data`, subprotocol `rex.data.terminal.v1`)**:
-   Streams a single block's output. Opened using a one-time 16-byte ticket from `data.connect`. Uses a binary handshake:
+2. **Data (`/api/data`, subprotocols `rex.data.terminal.v1` and `rex.data.bytes.v1`)**:
+   Opened using a one-time 16-byte ticket from `data.connect` (for terminal streams) or a tunnel connection event (for `rex.data.bytes.v1` tunnel streams). Uses a binary handshake:
    - Client sends a 17-byte `HELLO` (`0x01` + 16-byte ticket) or a 25-byte `RESUME` (`0x02` + 16-byte token + 8-byte little-endian byte offset).
    - Server replies with a 32-byte `WELCOME` (`0x81`, 16-byte reconnect token, 3 zero bytes, 4-byte expiry, and 8-byte channel nonce) or a `REJECT` (`0x82` + reason byte).
+   - `rex.data.terminal.v1` streams a single terminal block's output; `rex.data.bytes.v1` carries raw bidirectional byte streams for `com.superlogical.tunnel` connections.
 
 ## Pass-Through I/O and Rehydration
 
@@ -102,3 +110,9 @@ Programs in a block ask the server, not the host terminal, for colors and status
 - A block streams regardless of which window is active in the session. `--window` and `--block` resolve the target block from `session.view` without calling `session.focus_window`. Because `active_window_id` is shared across the session, calling `session.focus_window` would switch the active tab for every other attached client (including Rex.app).
 - Mutating window or block state (such as `session.new_window` or `session.own_block`) fails with `conflict` (HTTP 409) until the control connection is attached to the session via `session.attach` or `session.bootstrap`.
 - To size a block to the local terminal, the client must first claim ownership with `session.own_block` (`mode: "take"`) before calling `com.superlogical.terminal.resize`.
+
+### Port and Socket Forwarding (`com.superlogical.tunnel`)
+- Forwards are detached session blocks created with `session.new_block` using creator `com.superlogical.tunnel` in two flavors: `com.superlogical.tunnel.dial` (`-L`, client listens locally and server dials the target) and `com.superlogical.tunnel.listen` (`-R` and `ssh-agent`, server listens remotely and client dials the local target or SSH agent socket).
+- Each forwarded connection opens a `/api/data` WebSocket with subprotocol `rex.data.bytes.v1` (`src/rex/bytes.rs`) and relays raw bytes bidirectionally between the local TCP/Unix stream and the remote tunnel endpoint (`relay_io`).
+- `zrex forward ls`, `zrex forward close`, `zrex pick` (`Ctrl-F`), and `__complete` discover active, away, and orphaned forwards by querying `session.list_blocks`, `session.list_clients`, and `com.superlogical.tunnel.info` (`tunnel::list_server_forwards`).
+- `zrex forward open <BLOCK>` and the picker's `Ctrl-F` view query `com.superlogical.terminal.ports` to list listening TCP ports inside a terminal block, gracefully falling back on older servers that do not expose the method.

@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::completion::{CompletionMode, Shell};
 use crate::config::ServerConfig;
+use crate::forward::spec::Direction;
 
 pub(crate) const USAGE: &str = "\
 zrex: use a session on a Rex server from a terminal
@@ -12,6 +13,7 @@ Usage:
   zrex [--server SERVER] ls
   zrex [--server SERVER] [--detach-key KEY] p|pick
   zrex [--server SERVER] [--detach-key KEY] a|attach [SESSION] [--window SELECTOR] [--block SELECTOR]
+  zrex [--server SERVER] forward|fwd <new|open|share|ssh-agent|ls|close> [OPTIONS]
   zrex [--server SERVER] kill SESSION
   zrex completion zsh|bash|fish [--install [--dir DIR]]
   zrex --help | --version
@@ -29,6 +31,13 @@ Commands:
                        match exists, or uses the first session when SESSION is
                        omitted. Without --window, attaches to the session's
                        active window without changing what Rex.app shows.
+  forward, fwd         Manage TCP, Unix socket, and SSH agent port forwards:
+                         new [-s SESSION] [-v] (-L SPEC | -R SPEC)...
+                         open [-s SESSION] [-b ADDR] [-p PORT] [--url-only] TARGET
+                         share [-s SESSION] [-b ADDR] [-p PORT] TARGET
+                         ssh-agent [-s SESSION] [--agent PATH]
+                         ls [-s SESSION] [-A|--all] [--json] [-q|--quiet] [--short[=BOOL]]
+                         close [-s SESSION] [--orphaned] [--all] [FORWARD...]
   kill SESSION         Destroy the matching session on the target server.
   completion SHELL     Print a completion script for zsh, bash, or fish that
                        completes servers, sessions, windows, and blocks.
@@ -68,6 +77,7 @@ Picker Controls (zrex pick):
   Up/Down, Tab/Shift-Tab  Move selection
   Enter                   Attach to the selected target
   Ctrl-G                  Toggle Agents view (sorted by attention priority)
+  Ctrl-F                  Open Forwards view for the selected server/session
   Ctrl-V                  Toggle compact / tree layout
   Ctrl-N                  Create a new session
   Ctrl-T                  Create a new window in a session
@@ -76,7 +86,7 @@ Picker Controls (zrex pick):
   Ctrl-U                  Clear the current input
   Ctrl-A / Ctrl-E         Move cursor to start or end of input (or Home/End)
   Alt-Left / Alt-Right    Move by word (also Ctrl-Left/Right, Alt-B/F)
-  Esc                     Leave prompt or Agents view, or quit
+  Esc                     Leave prompt or Agents/Forwards view, or quit
   Ctrl-C, Ctrl-\\          Quit immediately (uses configured detach key)
 
 While Attached:
@@ -98,6 +108,7 @@ Configuration & Environment:
                             The name `local` is reserved.
 
   REX_SERVER                Default server (overridden by --server)
+  REX_SESSION               Default session for forward commands (overridden by -s)
   ZREX_DETACH_KEY           Default detach key (overridden by --detach-key)
   ZREX_PICKER_LAYOUT        Default picker layout (compact or tree)
   XDG_CONFIG_HOME           Overrides ~/.config for config.toml and fish
@@ -110,7 +121,49 @@ Examples:
   zrex a work -w 1.2             Attach to window 1, split block 2
   zrex a work -w -               Create a new window in `work` and attach
   zrex -d ctrl-] a work          Attach using Ctrl-] as the detach key
+  zrex fwd new -L 8080:localhost:3000  Forward local port 8080 to remote 3000
+  zrex fwd open 3000             Forward remote port 3000 and open in browser
+  zrex fwd ls                    List active forwards across servers
   zrex completion zsh --install  Install zsh tab completions";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ForwardCommand {
+    New {
+        session: Option<String>,
+        specs: Vec<(Direction, String)>,
+        verbose: bool,
+    },
+    Open {
+        session: Option<String>,
+        bind: Option<String>,
+        port: Option<u16>,
+        url_only: bool,
+        target: String,
+    },
+    Share {
+        session: Option<String>,
+        bind: Option<String>,
+        port: Option<u16>,
+        target: String,
+    },
+    SshAgent {
+        session: Option<String>,
+        agent: Option<PathBuf>,
+    },
+    List {
+        session: Option<String>,
+        all: bool,
+        json: bool,
+        quiet: bool,
+        short: bool,
+    },
+    Close {
+        session: Option<String>,
+        orphaned: bool,
+        all: bool,
+        ids: Vec<String>,
+    },
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -126,6 +179,7 @@ pub(crate) enum Command {
         block: Option<String>,
         detach_key: Option<String>,
     },
+    Forward(ForwardCommand),
     Kill {
         target: String,
     },
@@ -141,19 +195,30 @@ pub(crate) enum Subcommand {
     List,
     Pick,
     Attach,
+    Forward,
     Kill,
     Completion,
 }
 
 impl Subcommand {
-    pub(crate) const COMPLETION_NAMES: [&str; 7] =
-        ["a", "attach", "kill", "ls", "p", "pick", "completion"];
+    pub(crate) const COMPLETION_NAMES: [&str; 9] = [
+        "a",
+        "attach",
+        "forward",
+        "fwd",
+        "kill",
+        "ls",
+        "p",
+        "pick",
+        "completion",
+    ];
 
     pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
             "ls" => Some(Self::List),
             "p" | "pick" => Some(Self::Pick),
             "a" | "attach" => Some(Self::Attach),
+            "forward" | "fwd" => Some(Self::Forward),
             "kill" => Some(Self::Kill),
             "completion" => Some(Self::Completion),
             _ => None,
@@ -180,6 +245,7 @@ pub(crate) struct Arguments {
     detach_key: Option<String>,
     install: bool,
     dir: Option<String>,
+    forward_args: Vec<String>,
     pub(crate) pending: Option<ValueOption>,
     pub(crate) early_command: Option<Command>,
 }
@@ -189,7 +255,12 @@ impl Arguments {
     /// uses it to decide what kind of value to suggest.
     pub(crate) fn scan(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut parsed = Self::default();
+        let mut in_forward = false;
         for arg in args {
+            if in_forward {
+                parsed.forward_args.push(arg);
+                continue;
+            }
             if let Some(option) = parsed.pending.take() {
                 let slot = match option {
                     ValueOption::Server => &mut parsed.server,
@@ -210,7 +281,12 @@ impl Arguments {
                 "-d" | "--detach-key" => parsed.pending = Some(ValueOption::DetachKey),
                 "--install" => parsed.install = true,
                 "--dir" => parsed.pending = Some(ValueOption::Dir),
-                _ if parsed.command.is_none() => parsed.command = Some(arg),
+                _ if parsed.command.is_none() => {
+                    if Subcommand::parse(&arg) == Some(Subcommand::Forward) {
+                        in_forward = true;
+                    }
+                    parsed.command = Some(arg);
+                }
                 _ if parsed.target.is_none() => parsed.target = Some(arg),
                 _ => anyhow::bail!("unexpected argument {arg}"),
             }
@@ -235,12 +311,12 @@ pub(crate) fn parse_args(
         detach_key,
         install,
         dir,
+        forward_args,
         pending,
         early_command,
     } = Arguments::scan(args)?;
-    let server = ServerConfig::from_sources(server, env_server);
     if let Some(command) = early_command {
-        return Ok((server, command));
+        return Ok((ServerConfig::from_sources(server, env_server), command));
     }
     match pending {
         Some(ValueOption::Server) => anyhow::bail!("--server needs a server name or address"),
@@ -254,6 +330,16 @@ pub(crate) fn parse_args(
         Some(ValueOption::Dir) => anyhow::bail!("--dir needs a directory path"),
         None => {}
     }
+    if command.as_deref().and_then(Subcommand::parse) == Some(Subcommand::Forward) {
+        if window.is_some() || block.is_some() || detach_key.is_some() || install || dir.is_some() {
+            bail!(
+                "usage: zrex [--server SERVER] forward|fwd <new|open|share|ssh-agent|ls|close> [OPTIONS]"
+            );
+        }
+        let (server, cmd) = parse_forward_args(server, forward_args)?;
+        return Ok((ServerConfig::from_sources(server, env_server), cmd));
+    }
+    let server = ServerConfig::from_sources(server, env_server);
     let cmd = match command.as_deref() {
         Some(name) => match Subcommand::parse(name) {
             Some(Subcommand::List) => {
@@ -292,6 +378,7 @@ pub(crate) fn parse_args(
                     detach_key,
                 }
             }
+            Some(Subcommand::Forward) => unreachable!("handled before server resolution"),
             Some(Subcommand::Kill) => {
                 if window.is_some()
                     || block.is_some()
@@ -342,6 +429,370 @@ pub(crate) fn parse_args(
         None => Command::Help,
     };
     Ok((server, cmd))
+}
+
+fn parse_forward_args(
+    mut server: Option<String>,
+    args: Vec<String>,
+) -> Result<(Option<String>, Command)> {
+    let mut iter = args.into_iter();
+    let mut subcmd = None;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok((server, Command::Help)),
+            "-V" | "--version" => return Ok((server, Command::Version)),
+            "-S" | "--server" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--server needs a server name or address"))?;
+                server = Some(value);
+            }
+            _ if arg.starts_with('-') => {
+                bail!("unexpected option {arg} before forward subcommand");
+            }
+            _ => {
+                subcmd = Some(arg);
+                break;
+            }
+        }
+    }
+    let Some(subcmd) = subcmd else {
+        bail!("forward needs a subcommand: new, open, share, ssh-agent, ls, or close");
+    };
+
+    match subcmd.as_str() {
+        "new" => parse_forward_new(server, iter),
+        "open" => parse_forward_open(server, iter),
+        "share" => parse_forward_share(server, iter),
+        "ssh-agent" => parse_forward_ssh_agent(server, iter),
+        "ls" => parse_forward_ls(server, iter),
+        "close" => parse_forward_close(server, iter),
+        other => bail!(
+            "unknown forward subcommand {other}; use new, open, share, ssh-agent, ls, or close"
+        ),
+    }
+}
+
+fn parse_forward_new(
+    mut server: Option<String>,
+    mut iter: impl Iterator<Item = String>,
+) -> Result<(Option<String>, Command)> {
+    let mut session = None;
+    let mut specs = Vec::new();
+    let mut verbose = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok((server, Command::Help)),
+            "-V" | "--version" => return Ok((server, Command::Version)),
+            "-S" | "--server" => {
+                server =
+                    Some(iter.next().ok_or_else(|| {
+                        anyhow::anyhow!("--server needs a server name or address")
+                    })?);
+            }
+            "-s" | "--session" => {
+                session = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow::anyhow!("--session needs a session selector"))?,
+                );
+            }
+            "-L" | "--local" => {
+                let spec = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("-L/--local needs a forward spec"))?;
+                specs.push((Direction::Local, spec));
+            }
+            "-R" | "--remote" => {
+                let spec = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("-R/--remote needs a forward spec"))?;
+                specs.push((Direction::Remote, spec));
+            }
+            "-v" | "--verbose" => verbose = true,
+            _ => bail!("unexpected argument {arg}"),
+        }
+    }
+
+    if specs.is_empty() {
+        bail!("forward new requires at least one -L or -R spec");
+    }
+
+    Ok((
+        server,
+        Command::Forward(ForwardCommand::New {
+            session,
+            specs,
+            verbose,
+        }),
+    ))
+}
+
+fn parse_forward_open(
+    mut server: Option<String>,
+    mut iter: impl Iterator<Item = String>,
+) -> Result<(Option<String>, Command)> {
+    let mut session = None;
+    let mut bind = None;
+    let mut port = None;
+    let mut url_only = false;
+    let mut target = None;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok((server, Command::Help)),
+            "-V" | "--version" => return Ok((server, Command::Version)),
+            "-S" | "--server" => {
+                server =
+                    Some(iter.next().ok_or_else(|| {
+                        anyhow::anyhow!("--server needs a server name or address")
+                    })?);
+            }
+            "-s" | "--session" => {
+                session = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow::anyhow!("--session needs a session selector"))?,
+                );
+            }
+            "-b" | "--bind" => {
+                bind = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow::anyhow!("--bind needs an address"))?,
+                );
+            }
+            "-p" | "--port" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--port needs a TCP port number"))?;
+                let parsed: u16 = raw
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --port value `{raw}`"))?;
+                port = Some(parsed);
+            }
+            "--url-only" => url_only = true,
+            _ if arg.starts_with('-') => bail!("unexpected option {arg}"),
+            _ if target.is_none() => target = Some(arg),
+            _ => bail!("unexpected argument {arg}"),
+        }
+    }
+
+    let Some(target) = target else {
+        bail!("forward open needs a target (URL, host:port, port, or block)");
+    };
+
+    Ok((
+        server,
+        Command::Forward(ForwardCommand::Open {
+            session,
+            bind,
+            port,
+            url_only,
+            target,
+        }),
+    ))
+}
+
+fn parse_forward_share(
+    mut server: Option<String>,
+    mut iter: impl Iterator<Item = String>,
+) -> Result<(Option<String>, Command)> {
+    let mut session = None;
+    let mut bind = None;
+    let mut port = None;
+    let mut target = None;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok((server, Command::Help)),
+            "-V" | "--version" => return Ok((server, Command::Version)),
+            "-S" | "--server" => {
+                server =
+                    Some(iter.next().ok_or_else(|| {
+                        anyhow::anyhow!("--server needs a server name or address")
+                    })?);
+            }
+            "-s" | "--session" => {
+                session = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow::anyhow!("--session needs a session selector"))?,
+                );
+            }
+            "-b" | "--bind" => {
+                bind = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow::anyhow!("--bind needs an address"))?,
+                );
+            }
+            "-p" | "--port" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--port needs a TCP port number"))?;
+                let parsed: u16 = raw
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --port value `{raw}`"))?;
+                port = Some(parsed);
+            }
+            _ if arg.starts_with('-') => bail!("unexpected option {arg}"),
+            _ if target.is_none() => target = Some(arg),
+            _ => bail!("unexpected argument {arg}"),
+        }
+    }
+
+    let Some(target) = target else {
+        bail!("forward share needs a target (URL, host:port, or port)");
+    };
+
+    Ok((
+        server,
+        Command::Forward(ForwardCommand::Share {
+            session,
+            bind,
+            port,
+            target,
+        }),
+    ))
+}
+
+fn parse_forward_ssh_agent(
+    mut server: Option<String>,
+    mut iter: impl Iterator<Item = String>,
+) -> Result<(Option<String>, Command)> {
+    let mut session = None;
+    let mut agent = None;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok((server, Command::Help)),
+            "-V" | "--version" => return Ok((server, Command::Version)),
+            "-S" | "--server" => {
+                server =
+                    Some(iter.next().ok_or_else(|| {
+                        anyhow::anyhow!("--server needs a server name or address")
+                    })?);
+            }
+            "-s" | "--session" => {
+                session = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow::anyhow!("--session needs a session selector"))?,
+                );
+            }
+            "--agent" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--agent needs a socket path"))?;
+                agent = Some(PathBuf::from(path));
+            }
+            _ => bail!("unexpected argument {arg}"),
+        }
+    }
+
+    Ok((
+        server,
+        Command::Forward(ForwardCommand::SshAgent { session, agent }),
+    ))
+}
+
+fn parse_forward_ls(
+    mut server: Option<String>,
+    mut iter: impl Iterator<Item = String>,
+) -> Result<(Option<String>, Command)> {
+    let mut session = None;
+    let mut all = false;
+    let mut json = false;
+    let mut quiet = false;
+    let mut short = true;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok((server, Command::Help)),
+            "-V" | "--version" => return Ok((server, Command::Version)),
+            "-S" | "--server" => {
+                server =
+                    Some(iter.next().ok_or_else(|| {
+                        anyhow::anyhow!("--server needs a server name or address")
+                    })?);
+            }
+            "-s" | "--session" => {
+                session = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow::anyhow!("--session needs a session selector"))?,
+                );
+            }
+            "-A" | "--all" => all = true,
+            "--json" => json = true,
+            "-q" | "--quiet" => quiet = true,
+            "--short" | "--short=true" => short = true,
+            "--short=false" => short = false,
+            _ if arg.starts_with("--short=") => {
+                bail!("invalid --short value in `{arg}`; use true or false");
+            }
+            _ => bail!("unexpected argument {arg}"),
+        }
+    }
+
+    Ok((
+        server,
+        Command::Forward(ForwardCommand::List {
+            session,
+            all,
+            json,
+            quiet,
+            short,
+        }),
+    ))
+}
+
+fn parse_forward_close(
+    mut server: Option<String>,
+    mut iter: impl Iterator<Item = String>,
+) -> Result<(Option<String>, Command)> {
+    let mut session = None;
+    let mut orphaned = false;
+    let mut all = false;
+    let mut ids = Vec::new();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok((server, Command::Help)),
+            "-V" | "--version" => return Ok((server, Command::Version)),
+            "-S" | "--server" => {
+                server =
+                    Some(iter.next().ok_or_else(|| {
+                        anyhow::anyhow!("--server needs a server name or address")
+                    })?);
+            }
+            "-s" | "--session" => {
+                session = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow::anyhow!("--session needs a session selector"))?,
+                );
+            }
+            "--orphaned" => orphaned = true,
+            "--all" => all = true,
+            _ if arg.starts_with('-') => bail!("unexpected option {arg}"),
+            _ => ids.push(arg),
+        }
+    }
+
+    if !all && !orphaned && ids.is_empty() {
+        bail!("forward close requires at least one forward ID, --all, or --orphaned");
+    }
+    if all && orphaned {
+        bail!("cannot combine --all and --orphaned");
+    }
+    if (all || orphaned) && !ids.is_empty() {
+        bail!("cannot combine --all or --orphaned with explicit forward IDs");
+    }
+
+    Ok((
+        server,
+        Command::Forward(ForwardCommand::Close {
+            session,
+            orphaned,
+            all,
+            ids,
+        }),
+    ))
 }
 
 #[cfg(test)]
@@ -603,6 +1054,220 @@ mod tests {
             assert_eq!(
                 err.to_string(),
                 "usage: zrex completion zsh|bash|fish [--install [--dir DIR]]"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_forward_new_open_share_ssh_agent_ls_close() {
+        for sub in ["forward", "fwd"] {
+            let (server, cmd) = parse_args(
+                args(&[
+                    "-S",
+                    "office",
+                    sub,
+                    "new",
+                    "-s",
+                    "work",
+                    "-v",
+                    "-L",
+                    "8080:localhost:3000",
+                    "--remote",
+                    "9000:127.0.0.1:4000",
+                    "--local",
+                    "/tmp/a.sock:/var/run/b.sock",
+                ]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(server, ServerConfig::Explicit("office".to_owned()));
+            assert_eq!(
+                cmd,
+                Command::Forward(ForwardCommand::New {
+                    session: Some("work".to_owned()),
+                    specs: vec![
+                        (Direction::Local, "8080:localhost:3000".to_owned()),
+                        (Direction::Remote, "9000:127.0.0.1:4000".to_owned()),
+                        (Direction::Local, "/tmp/a.sock:/var/run/b.sock".to_owned()),
+                    ],
+                    verbose: true,
+                })
+            );
+
+            let (server, cmd) = parse_args(
+                args(&[
+                    sub,
+                    "-S",
+                    "prod",
+                    "open",
+                    "--session",
+                    "dev",
+                    "-b",
+                    "*",
+                    "-p",
+                    "8081",
+                    "--url-only",
+                    "http://localhost:3000/app",
+                ]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(server, ServerConfig::Explicit("prod".to_owned()));
+            assert_eq!(
+                cmd,
+                Command::Forward(ForwardCommand::Open {
+                    session: Some("dev".to_owned()),
+                    bind: Some("*".to_owned()),
+                    port: Some(8081),
+                    url_only: true,
+                    target: "http://localhost:3000/app".to_owned(),
+                })
+            );
+
+            let (server, cmd) = parse_args(
+                args(&[
+                    sub, "share", "--bind", "0.0.0.0", "--port", "9090", "3000", "--server", "lab",
+                ]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(server, ServerConfig::Explicit("lab".to_owned()));
+            assert_eq!(
+                cmd,
+                Command::Forward(ForwardCommand::Share {
+                    session: None,
+                    bind: Some("0.0.0.0".to_owned()),
+                    port: Some(9090),
+                    target: "3000".to_owned(),
+                })
+            );
+
+            let (_, cmd) = parse_args(
+                args(&[sub, "ssh-agent", "-s", "work", "--agent", "/tmp/agent.sock"]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                cmd,
+                Command::Forward(ForwardCommand::SshAgent {
+                    session: Some("work".to_owned()),
+                    agent: Some(PathBuf::from("/tmp/agent.sock")),
+                })
+            );
+
+            let (_, cmd) = parse_args(args(&[sub, "ls"]), None).unwrap();
+            assert_eq!(
+                cmd,
+                Command::Forward(ForwardCommand::List {
+                    session: None,
+                    all: false,
+                    json: false,
+                    quiet: false,
+                    short: true,
+                })
+            );
+
+            let (_, cmd) = parse_args(
+                args(&[
+                    sub,
+                    "ls",
+                    "-s",
+                    "work",
+                    "-A",
+                    "--json",
+                    "-q",
+                    "--short=false",
+                ]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                cmd,
+                Command::Forward(ForwardCommand::List {
+                    session: Some("work".to_owned()),
+                    all: true,
+                    json: true,
+                    quiet: true,
+                    short: false,
+                })
+            );
+
+            let (_, cmd) = parse_args(args(&[sub, "ls", "--short=true"]), None).unwrap();
+            assert_eq!(
+                cmd,
+                Command::Forward(ForwardCommand::List {
+                    session: None,
+                    all: false,
+                    json: false,
+                    quiet: false,
+                    short: true,
+                })
+            );
+
+            let (_, cmd) = parse_args(
+                args(&[sub, "close", "-s", "work", "abc123", "block:def456"]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                cmd,
+                Command::Forward(ForwardCommand::Close {
+                    session: Some("work".to_owned()),
+                    orphaned: false,
+                    all: false,
+                    ids: vec!["abc123".to_owned(), "block:def456".to_owned()],
+                })
+            );
+
+            let (_, cmd) = parse_args(args(&[sub, "close", "--orphaned"]), None).unwrap();
+            assert_eq!(
+                cmd,
+                Command::Forward(ForwardCommand::Close {
+                    session: None,
+                    orphaned: true,
+                    all: false,
+                    ids: Vec::new(),
+                })
+            );
+
+            let (_, cmd) = parse_args(args(&[sub, "close", "--all"]), None).unwrap();
+            assert_eq!(
+                cmd,
+                Command::Forward(ForwardCommand::Close {
+                    session: None,
+                    orphaned: false,
+                    all: true,
+                    ids: Vec::new(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_forward_combinations() {
+        for bad in [
+            args(&["forward"]),
+            args(&["fwd", "bogus"]),
+            args(&["forward", "new"]),
+            args(&["forward", "new", "-L"]),
+            args(&["forward", "new", "-L", "8080:localhost:3000", "extra"]),
+            args(&["forward", "open"]),
+            args(&["forward", "open", "-p", "notaport", "3000"]),
+            args(&["forward", "open", "3000", "extra"]),
+            args(&["forward", "share"]),
+            args(&["forward", "share", "--url-only", "3000"]),
+            args(&["forward", "ssh-agent", "extra"]),
+            args(&["forward", "ls", "--short=maybe"]),
+            args(&["forward", "ls", "extra"]),
+            args(&["forward", "close"]),
+            args(&["forward", "close", "--all", "--orphaned"]),
+            args(&["forward", "close", "--all", "abc123"]),
+            args(&["forward", "close", "--orphaned", "abc123"]),
+            args(&["-w", "1", "forward", "ls"]),
+        ] {
+            assert!(
+                parse_args(bad.clone(), None).is_err(),
+                "expected error for {bad:?}"
             );
         }
     }

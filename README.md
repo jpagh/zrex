@@ -12,6 +12,7 @@ A lightweight command-line client for a [Rex](https://www.superlogical.com/rex/d
 - **Direct terminal pass-through**: Runs in your terminal's normal screen buffer so native scrollback, native mouse text selection, clickable URLs, Kitty graphics, and OSC escape sequences work directly without an intermediate renderer (OSC 0/2 window titles are prefixed with `zrex:` while attached and restored on detach).
 - **Full state rehydration**: Restores scrollback history, cursor state, colors, and terminal modes from the server on attach, and resets terminal modes cleanly on detach.
 - **Automatic reconnection**: Reconnects when the network drops and resumes the terminal stream from the last received byte.
+- **Port and socket forwarding**: Forward TCP ports, Unix sockets, and SSH agents with `zrex forward` (`zrex fwd`), open remote web servers in your local browser, or manage forwards interactively with `Ctrl-F` in `zrex pick`.
 
 ## Requirements
 
@@ -74,7 +75,7 @@ To reach a Rex server on another machine over Tailscale, use the HTTPS address t
 
 ### Attach Picker
 
-Run `zrex pick` (or `zrex p`), type to filter, and use the arrow keys (or `Tab`/`Shift-Tab`) and Enter to attach in the same terminal. Press `Ctrl-G` to toggle the **Agents** view, which filters to panes reporting OSC 7501 program status or running a known coding agent process and sorts them by attention priority (`blocked`, `error`, `working`, `done`, `idle`, then statusless agents). Press `Ctrl-V` to toggle between the default `compact` layout and the host-and-session `tree` layout (with right-aligned status and details); set `picker_layout = "tree"` in `~/.config/zrex/config.toml` or `ZREX_PICKER_LAYOUT=tree` to start in tree layout by default. Detaching (`Ctrl-\`) from a session attached via the picker returns you to the picker—staying in the Agents view if you attached from it—with a refreshed view, and pressing `Ctrl-\` in the picker quits back to your shell—so a double `Ctrl-\` detaches all the way out. Press `Ctrl-N` to create a new session (optionally choosing a server and name, or pressing Enter for the default), `Ctrl-T` to create a new window in a session (defaulting to the highlighted target's session), `Ctrl-R` to rename the highlighted session, window, or block (clearing with `Ctrl-U` restores the server default), or `Ctrl-K` to kill a session, window, or block (use `Tab`/arrows or `s`/`w`/`b` to choose the scope, and `Enter`/`y` to confirm). Renames and kills update the picker in place so you can keep working without leaving it. `Ctrl-U` clears the current input, `Esc` backs out of a prompt (or the Agents view) or quits the picker, and `Ctrl-C` or `Ctrl-\` quits immediately from any prompt.
+Run `zrex pick` (or `zrex p`), type to filter, and use the arrow keys (or `Tab`/`Shift-Tab`) and Enter to attach in the same terminal. Press `Ctrl-G` to toggle the **Agents** view, which filters to panes reporting OSC 7501 program status or running a known coding agent process and sorts them by attention priority (`blocked`, `error`, `working`, `done`, `idle`, then statusless agents). Press `Ctrl-V` to toggle between the default `compact` layout and the host-and-session `tree` layout (with right-aligned status and details); set `picker_layout = "tree"` in `~/.config/zrex/config.toml` or `ZREX_PICKER_LAYOUT=tree` to start in tree layout by default. Detaching (`Ctrl-\`) from a session attached via the picker returns you to the picker—staying in the Agents view if you attached from it—with a refreshed view, and pressing `Ctrl-\` in the picker quits back to your shell—so a double `Ctrl-\` detaches all the way out. Press `Ctrl-N` to create a new session (optionally choosing a server and name, or pressing Enter for the default), `Ctrl-T` to create a new window in a session (defaulting to the highlighted target's session), `Ctrl-R` to rename the highlighted session, window, or block (clearing with `Ctrl-U` restores the server default), or `Ctrl-K` to kill a session, window, or block (use `Tab`/arrows or `s`/`w`/`b` to choose the scope, and `Enter`/`y` to confirm). Renames and kills update the picker in place so you can keep working without leaving it. Press `Ctrl-F` to open the Forwards view for the highlighted session and terminal, where you can inspect active forwards and detected listening ports, forward (`Enter`) or open (`o`) a port in your browser, start a custom `-L`/`-R` spec (`n`), toggle SSH agent forwarding (`a`), or close a forward (`d`/`Ctrl-K`). Forwards started in the picker stay active while you attach to panes and close when you exit the picker. `Ctrl-U` clears the current input, `Esc` backs out of a prompt (or the Agents/Forwards view) or quits the picker, and `Ctrl-C` or `Ctrl-\` quits immediately from any prompt.
 
 Use `Alt/Option-←` and `Alt/Option-→` to move by word. `Ctrl-←`/`Ctrl-→` and `Alt-B`/`Alt-F` also work, depending on what your terminal sends. `Home`/`End` or `Ctrl-A`/`Ctrl-E` go to the start or end of the query.
 
@@ -100,9 +101,39 @@ Each choice shows its server name. `zrex pick` (or `zrex p`) opens immediately a
 
 `ls` prints each window's label and, beside it, the live terminal title its focused block reports (falling back to the foreground process name when no live title is set).
 
+### Port and Socket Forwarding
+
+Use `zrex forward` (or `zrex fwd`) to forward TCP ports, Unix sockets, and your local SSH agent over the Rex connection.
+
+```sh
+# Forward local port 8080 to localhost:3000 on the remote server (-L)
+zrex -S office fwd new -L 8080:localhost:3000
+
+# Expose local port 5173 on remote port 9000 (-R) and combine multiple specs
+zrex -S office fwd new -s work -L 8080:localhost:3000 -R 9000:localhost:5173
+
+# Forward a remote port, URL, or terminal block's listening port and open it locally
+zrex -S office fwd open 3000
+zrex -S office fwd open http://localhost:3000/dashboard --url-only
+
+# Expose a local port or URL on the remote server
+zrex -S office fwd share 5173
+
+# Forward the local SSH agent ($SSH_AUTH_SOCK or --agent PATH) to a remote session
+zrex -S office fwd ssh-agent -s work
+
+# List active forwards across servers (or filter by server/session)
+zrex fwd ls
+zrex -S office fwd ls -s work --json
+
+# Close forwards by short 6-character ID, --orphaned, or --all
+zrex -S office fwd close a1b2c3
+zrex -S office fwd close --orphaned
+```
+
 ### Shell Completion
 
-`zrex completion` prints a script that completes saved server names for `--server` (`-S`), plus session labels, window numbers and labels, and block numbers and labels from the live server.
+`zrex completion` prints a script that completes saved server names for `--server` (`-S`), `forward` (`fwd`) subcommands and flags, session labels (including `-s`/`--session`), window numbers and labels, block numbers and labels, and live forward IDs for `zrex forward close`.
 
 ```sh
 # zsh (after compinit, in ~/.zshrc)
