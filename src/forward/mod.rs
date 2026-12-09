@@ -10,7 +10,6 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
-use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 
 use crate::cli::ForwardCommand;
@@ -158,10 +157,10 @@ async fn run_open(
         OpenTarget::Block(selector) => {
             session::attach(&mut ctrl, &session_id).await?;
             let view = session::view(&mut ctrl, &session_id).await?;
-            let block_id = resolve_terminal_block(&view, &selector)?;
+            let block_id = session::resolve_block(&view, &selector)?;
             let detected =
                 session::terminal_ports(&mut ctrl, BlockRef::new(&session_id, &block_id)).await?;
-            if detected.status == "unsupported" {
+            if detected.status.is_unsupported() {
                 bail!("this server does not support terminal port detection");
             }
             if detected.ports.is_empty() {
@@ -640,59 +639,6 @@ fn resolve_list_session_filter(
     env_session.filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-fn resolve_terminal_block(view: &Value, selector: &str) -> Result<String> {
-    let windows = session::windows(view);
-    let all_blocks: Vec<&session::BlockSummary> =
-        windows.iter().flat_map(|w| w.blocks.iter()).collect();
-
-    if let Some(exact) = all_blocks.iter().find(|b| b.id == selector) {
-        return Ok(exact.id.clone());
-    }
-
-    let label_matches: Vec<&session::BlockSummary> = all_blocks
-        .iter()
-        .copied()
-        .filter(|b| !b.label.is_empty() && b.label.eq_ignore_ascii_case(selector))
-        .collect();
-    if label_matches.len() == 1 {
-        return Ok(label_matches[0].id.clone());
-    }
-    if label_matches.len() > 1 {
-        bail!("block label `{selector}` is ambiguous across windows");
-    }
-
-    let prefix_matches: Vec<&session::BlockSummary> = all_blocks
-        .iter()
-        .copied()
-        .filter(|b| !b.label.is_empty() && b.label.starts_with(selector))
-        .collect();
-    if prefix_matches.len() == 1 {
-        return Ok(prefix_matches[0].id.clone());
-    }
-
-    if selector.len() >= 4 {
-        let suffix_matches: Vec<&session::BlockSummary> = all_blocks
-            .iter()
-            .copied()
-            .filter(|b| b.id.ends_with(selector))
-            .collect();
-        if suffix_matches.len() == 1 {
-            return Ok(suffix_matches[0].id.clone());
-        }
-        if suffix_matches.len() > 1 {
-            bail!("block ID suffix `{selector}` is ambiguous");
-        }
-    }
-
-    if let Some(block_id) = session::block_of(view, Some(selector), None)
-        .or_else(|| session::block_of(view, None, Some(selector)))
-    {
-        return Ok(block_id);
-    }
-
-    bail!("no terminal block matches `{selector}` in session")
-}
-
 pub(crate) fn short_block_id(block_id: &str) -> &str {
     let suffix = block_id.rsplit_once(':').map_or(block_id, |(_, rest)| rest);
     if suffix.len() <= 6 {
@@ -751,7 +697,7 @@ fn format_list_json(entries: &[ForwardEntry], multi_server: bool) -> Result<Stri
             block_id: &entry.block_id,
             state: entry.state.as_str(),
             direction: entry.direction(),
-            flavor: &entry.flavor,
+            flavor: entry.flavor.as_str(),
             ssh_agent: entry.ssh_agent,
             client: entry.client.as_deref(),
             listen: entry.listen.as_deref(),
@@ -944,7 +890,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use futures_util::{SinkExt, StreamExt};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
@@ -964,7 +910,7 @@ mod tests {
             session_label: session_label.to_owned(),
             block_id: block_id.to_owned(),
             state,
-            flavor: flavor.to_owned(),
+            flavor: session::TunnelFlavor::parse(flavor).unwrap(),
             ssh_agent: false,
             client: Some("laptop".to_owned()),
             listen: Some("127.0.0.1:8080".to_owned()),
@@ -1085,18 +1031,18 @@ mod tests {
             }]
         });
         assert_eq!(
-            resolve_terminal_block(&view, "web").unwrap(),
+            session::resolve_block(&view, "web").unwrap(),
             "block:term1234"
         );
         assert_eq!(
-            resolve_terminal_block(&view, "5678").unwrap(),
+            session::resolve_block(&view, "5678").unwrap(),
             "block:term5678"
         );
         assert_eq!(
-            resolve_terminal_block(&view, "block:term5678").unwrap(),
+            session::resolve_block(&view, "block:term5678").unwrap(),
             "block:term5678"
         );
-        assert!(resolve_terminal_block(&view, "missing").is_err());
+        assert!(session::resolve_block(&view, "missing").is_err());
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -14,10 +14,10 @@ use crate::forward::spec::{
     Direction, Endpoint, ForwardSpec, expand_local_unix_path, format_host_port, tunnel_label,
 };
 use crate::rex::bytes::{self, BytesStream, relay_io};
-use crate::rex::control::{CALL_TIME, Control, Events, PendingCall};
+use crate::rex::control::{Control, Events, PendingCall, parse_data_ticket};
 use crate::rex::proto::{self, ApiError};
 use crate::rex::{BlockRef, ServerAddress, random_conn_ref};
-use crate::session::{self, BlockRecord, ClientRecord, TunnelInfo};
+use crate::session::{self, BlockRecord, ClientRecord, TunnelFlavor, TunnelInfo};
 
 const TUNNEL_CREATOR: &str = "com.superlogical.tunnel";
 const FLAVOR_DIAL: &str = "com.superlogical.tunnel.dial";
@@ -52,7 +52,7 @@ pub struct ForwardEntry {
     pub session_label: String,
     pub block_id: String,
     pub state: ForwardState,
-    pub flavor: String,
+    pub flavor: TunnelFlavor,
     pub ssh_agent: bool,
     pub client: Option<String>,
     pub listen: Option<String>,
@@ -63,7 +63,7 @@ pub struct ForwardEntry {
 
 impl ForwardEntry {
     pub fn direction(&self) -> &'static str {
-        if self.flavor == "dial" {
+        if self.flavor.is_dial() {
             "client -> server"
         } else {
             "server -> client"
@@ -171,7 +171,7 @@ pub async fn list_server_forwards(
                 None => block.owner.clone().or_else(|| info.last_owner.clone()),
             };
 
-            let (listen, connect) = if info.flavor == "dial" {
+            let (listen, connect) = if info.flavor.is_dial() {
                 (info.client_address, info.target)
             } else {
                 (info.address, info.client_target)
@@ -920,7 +920,7 @@ fn tunnel_matches_request(info: &TunnelInfo, request: &ForwardRequest) -> bool {
         ForwardRequest::Spec(spec) | ForwardRequest::LocalPreferPort(spec)
             if spec.direction == Direction::Local =>
         {
-            if info.flavor != "dial" || info.ssh_agent {
+            if !info.flavor.is_dial() || info.ssh_agent {
                 return false;
             }
             match &spec.target {
@@ -934,7 +934,7 @@ fn tunnel_matches_request(info: &TunnelInfo, request: &ForwardRequest) -> bool {
             }
         }
         ForwardRequest::Spec(spec) | ForwardRequest::LocalPreferPort(spec) => {
-            if info.flavor != "listen" || info.ssh_agent {
+            if !info.flavor.is_listen() || info.ssh_agent {
                 return false;
             }
             match &spec.listen {
@@ -950,7 +950,7 @@ fn tunnel_matches_request(info: &TunnelInfo, request: &ForwardRequest) -> bool {
                 }
             }
         }
-        ForwardRequest::SshAgent { .. } => info.flavor == "listen" && info.ssh_agent,
+        ForwardRequest::SshAgent { .. } => info.flavor.is_listen() && info.ssh_agent,
     }
 }
 
@@ -1346,25 +1346,16 @@ fn start_data_connect(
     block_id: &str,
     data_ref_id: &str,
 ) -> Result<PendingCall> {
-    ctrl.start_call_guarded(
-        "data.connect",
-        json!({
-            "session_id": session_id,
-            "block_id": block_id,
-            "data_ref_id": data_ref_id,
-            "subprotocol": bytes::SUBPROTOCOL,
-        }),
+    ctrl.start_data_connect(
+        BlockRef::new(session_id, block_id),
+        data_ref_id,
+        bytes::SUBPROTOCOL,
     )
 }
 
 async fn finish_data_ticket(call: PendingCall) -> Result<String> {
-    let reply = call.wait("data.connect", CALL_TIME).await?;
-    reply
-        .get("ticket")
-        .and_then(Value::as_str)
-        .filter(|ticket| !ticket.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow!("data.connect returned no ticket"))
+    let reply = call.finish().await?;
+    parse_data_ticket(&reply)
 }
 
 #[cfg(test)]

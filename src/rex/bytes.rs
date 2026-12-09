@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::Result;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -10,7 +10,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-use super::{CONNECT_TIME, ServerAddress, Socket, data, frame};
+use super::{ServerAddress, Socket, data};
 
 pub const SUBPROTOCOL: &str = "rex.data.bytes.v1";
 pub const MAX_FRAME_BYTES: usize = 65_536;
@@ -46,25 +46,7 @@ pub struct BytesStream {
 impl BytesStream {
     pub async fn open(server: &ServerAddress, ticket: &str) -> Result<Self> {
         let hello = data::hello_frame(ticket)?;
-        let mut ws = server.open("/api/data", SUBPROTOCOL).await?;
-        tokio::time::timeout(CONNECT_TIME, ws.send(Message::Binary(hello.into())))
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "the server took no data hello within {}s",
-                    CONNECT_TIME.as_secs()
-                )
-            })??;
-
-        let Some(message) = frame(&mut ws, "a data handshake").await? else {
-            bail!("the server closed the data connection during the handshake");
-        };
-        let bytes = match message {
-            Message::Binary(bytes) => bytes,
-            other => bail!("the server sent {other:?} during the data handshake"),
-        };
-        let _ = data::parse_welcome(&bytes)?;
-
+        let (ws, _, _) = data::open_data_socket(server, SUBPROTOCOL, hello).await?;
         Ok(Self { ws })
     }
 

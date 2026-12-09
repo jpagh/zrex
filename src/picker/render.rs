@@ -589,7 +589,7 @@ fn render_forwards_mode(
 fn format_forward_row(entry: &ForwardEntry, max_width: usize) -> Vec<StyledSpan> {
     let dir = if entry.ssh_agent {
         "ssh-agent"
-    } else if entry.flavor == "dial" {
+    } else if entry.flavor.is_dial() {
         "-L"
     } else {
         "-R"
@@ -1668,7 +1668,7 @@ mod tests {
                 session_label: "work".to_owned(),
                 block_id: "block:fwd1".to_owned(),
                 state: ForwardState::Active,
-                flavor: "dial".to_owned(),
+                flavor: crate::session::TunnelFlavor::Dial,
                 ssh_agent: false,
                 client: Some("host".to_owned()),
                 listen: Some("127.0.0.1:8080".to_owned()),

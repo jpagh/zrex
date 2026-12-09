@@ -523,7 +523,14 @@ mod tests {
             })))
             .unwrap();
         let titles = finish_window_titles(
-            vec![("window:1".to_owned(), title_rx, Some(proc_rx))],
+            vec![(
+                "window:1".to_owned(),
+                session::PendingCall::from_receiver("com.superlogical.terminal.title", title_rx),
+                Some(session::PendingCall::from_receiver(
+                    "com.superlogical.terminal.process",
+                    proc_rx,
+                )),
+            )],
             Instant::now() + DISCOVERY_TIME,
         )
         .await;

@@ -54,30 +54,76 @@ pub struct Control {
 pub type Events = mpsc::UnboundedReceiver<(String, Value)>;
 
 pub struct PendingCall {
+    method: String,
     id: Option<String>,
     rx: Option<oneshot::Receiver<Result<Value>>>,
     pending: Pending,
 }
 
 impl PendingCall {
-    pub async fn wait(mut self, method: &str, timeout: Duration) -> Result<Value> {
+    #[cfg(test)]
+    pub fn from_receiver(method: &str, rx: oneshot::Receiver<Result<Value>>) -> Self {
+        Self {
+            method: method.to_owned(),
+            id: None,
+            rx: Some(rx),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub async fn finish(self) -> Result<Value> {
+        self.wait(CALL_TIME).await
+    }
+
+    pub async fn wait(mut self, timeout: Duration) -> Result<Value> {
         let rx = self.rx.take().expect("PendingCall waited once");
         match tokio::time::timeout(timeout, rx).await {
             Ok(received) => {
                 self.id = None;
-                received.map_err(|_| anyhow!("the control connection ended during {method}"))?
+                received
+                    .map_err(|_| anyhow!("the control connection ended during {}", self.method))?
             }
             Err(_) => {
                 if let Some(id) = self.id.take() {
                     self.pending.lock().unwrap().remove(&id);
                 }
                 Err(anyhow::Error::new(CallTimeout(format!(
-                    "the server did not answer {method} within {}",
+                    "the server did not answer {} within {}",
+                    self.method,
                     format_timeout(timeout)
                 ))))
             }
         }
     }
+
+    pub async fn wait_until(mut self, deadline: tokio::time::Instant) -> Result<Value> {
+        let rx = self.rx.take().expect("PendingCall waited once");
+        match tokio::time::timeout_at(deadline, rx).await {
+            Ok(received) => {
+                self.id = None;
+                received
+                    .map_err(|_| anyhow!("the control connection ended during {}", self.method))?
+            }
+            Err(_) => {
+                if let Some(id) = self.id.take() {
+                    self.pending.lock().unwrap().remove(&id);
+                }
+                Err(anyhow::Error::new(CallTimeout(format!(
+                    "the server did not answer {} before deadline",
+                    self.method
+                ))))
+            }
+        }
+    }
+}
+
+pub fn parse_data_ticket(reply: &Value) -> Result<String> {
+    reply
+        .get("ticket")
+        .and_then(Value::as_str)
+        .filter(|ticket| !ticket.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("data.connect returned no ticket"))
 }
 
 impl Drop for PendingCall {
@@ -339,10 +385,41 @@ impl Control {
     pub fn start_call_guarded(&mut self, method: &str, payload: Value) -> Result<PendingCall> {
         let (id, rx) = self.start_call_with_id(method, payload)?;
         Ok(PendingCall {
+            method: method.to_owned(),
             id: Some(id),
             rx: Some(rx),
             pending: Arc::clone(&self.pending),
         })
+    }
+
+    pub fn start_data_connect(
+        &mut self,
+        block: BlockRef<'_>,
+        data_ref_id: &str,
+        subprotocol: &str,
+    ) -> Result<PendingCall> {
+        self.start_call_guarded(
+            "data.connect",
+            serde_json::json!({
+                "session_id": block.session_id,
+                "block_id": block.block_id,
+                "data_ref_id": data_ref_id,
+                "subprotocol": subprotocol,
+            }),
+        )
+    }
+
+    pub async fn data_connect(
+        &mut self,
+        block: BlockRef<'_>,
+        data_ref_id: &str,
+        subprotocol: &str,
+    ) -> Result<String> {
+        let reply = self
+            .start_data_connect(block, data_ref_id, subprotocol)?
+            .finish()
+            .await?;
+        parse_data_ticket(&reply)
     }
 
     fn start_call_with_id(

@@ -143,11 +143,11 @@ impl PersistedForward {
         match &self.kind {
             PersistedKind::SshAgent => entry.ssh_agent,
             PersistedKind::Local { target, .. } => {
-                entry.flavor == "dial"
+                entry.flavor.is_dial()
                     && entry.connect.as_deref() == Some(target.display_string().as_str())
             }
             PersistedKind::Remote { listen, target } => {
-                entry.flavor == "listen"
+                entry.flavor.is_listen()
                     && !entry.ssh_agent
                     && entry.listen.as_deref() == Some(listen.display_string().as_str())
                     && entry.connect.as_deref() == Some(target.display_string().as_str())
