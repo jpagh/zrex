@@ -2190,7 +2190,7 @@ mod tests {
             session_label: "work".to_owned(),
             block_id: "block:fwd1".to_owned(),
             state: ForwardState::Active,
-            flavor: "dial".to_owned(),
+            flavor: crate::session::TunnelFlavor::Dial,
             ssh_agent: false,
             client: Some("laptop".to_owned()),
             listen: Some("127.0.0.1:8080".to_owned()),

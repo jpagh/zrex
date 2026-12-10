@@ -4,7 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{CONNECT_TIME, ServerAddress, frame};
+use super::{CONNECT_TIME, ServerAddress, Socket, frame};
 
 pub const SUBPROTOCOL: &str = "rex.data.terminal.v1";
 
@@ -55,24 +55,7 @@ impl Data {
     }
 
     async fn connect(server: &ServerAddress, handshake: Vec<u8>) -> Result<Self> {
-        let mut ws = server.open("/api/data", SUBPROTOCOL).await?;
-        tokio::time::timeout(CONNECT_TIME, ws.send(Message::Binary(handshake.into())))
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "the server took no data hello within {}s",
-                    CONNECT_TIME.as_secs()
-                )
-            })??;
-
-        let Some(message) = frame(&mut ws, "a data handshake").await? else {
-            bail!("the server closed the data connection during the handshake");
-        };
-        let bytes = match message {
-            Message::Binary(bytes) => bytes,
-            other => bail!("the server sent {other:?} during the data handshake"),
-        };
-        let (token, nonce) = parse_welcome(&bytes)?;
+        let (mut ws, token, nonce) = open_data_socket(server, SUBPROTOCOL, handshake).await?;
 
         let (chunks_tx, chunks_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -139,6 +122,32 @@ impl Data {
             Err(error) => Err(error),
         }
     }
+}
+
+pub(crate) async fn open_data_socket(
+    server: &ServerAddress,
+    subprotocol: &'static str,
+    handshake: Vec<u8>,
+) -> Result<(Socket, [u8; 16], u64)> {
+    let mut ws = server.open("/api/data", subprotocol).await?;
+    tokio::time::timeout(CONNECT_TIME, ws.send(Message::Binary(handshake.into())))
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "the server took no data hello within {}s",
+                CONNECT_TIME.as_secs()
+            )
+        })??;
+
+    let Some(message) = frame(&mut ws, "a data handshake").await? else {
+        bail!("the server closed the data connection during the handshake");
+    };
+    let bytes = match message {
+        Message::Binary(bytes) => bytes,
+        other => bail!("the server sent {other:?} during the data handshake"),
+    };
+    let (token, nonce) = parse_welcome(&bytes)?;
+    Ok((ws, token, nonce))
 }
 
 pub(crate) fn hello_frame(ticket: &str) -> Result<Vec<u8>> {

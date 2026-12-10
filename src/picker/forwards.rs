@@ -119,7 +119,7 @@ impl ForwardsView {
         self.forwards.iter().find(|fwd| {
             fwd.session_id == self.session_id
                 && fwd.state == ForwardState::Active
-                && fwd.flavor == "dial"
+                && fwd.flavor.is_dial()
                 && fwd
                     .connect
                     .as_deref()
@@ -214,7 +214,7 @@ impl ForwardsView {
                     }
                 } else if let Some(fwd) = self.selected_forward()
                     && fwd.state == ForwardState::Active
-                    && fwd.flavor == "dial"
+                    && fwd.flavor.is_dial()
                     && let Some(listen_addr) = fwd.listen.as_deref()
                     && is_tcp_listen_addr(listen_addr)
                 {
